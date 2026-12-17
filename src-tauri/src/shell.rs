@@ -3,6 +3,7 @@
 //! - reserving screen edges through the AppBar API so maximized windows use
 //!   the work area instead of sitting underneath the top bar / dock
 //! - keeping the always-on-top overlays pinned to the screen edges
+//! - smooth auto-hide + click-through for the bottom dock
 //! - launching real Windows apps / URIs from the dock
 //! - misc system actions (Show Desktop, quit confirmation)
 
@@ -14,8 +15,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Mutex;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use tauri::Emitter;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_SYNCHRONIZE,
@@ -39,11 +41,16 @@ const WATCHDOG_FLAG: &str = "--pavilion-restore-taskbar-watchdog";
 const LAYOUT_TICK: Duration = Duration::from_millis(120);
 /// Every Nth layout tick also makes sure the native taskbar stays hidden.
 const TASKBAR_CHECK_EVERY: u32 = 6;
+/// Grace delay before hiding the dock after the cursor leaves it.
+const DOCK_HIDE_DELAY: Duration = Duration::from_millis(420);
+/// Bottom screen-edge trigger thickness in physical pixels.
+const DOCK_TRIGGER_EDGE_PX: i32 = 4;
 
 static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static WATCHER_RUNNING: AtomicBool = AtomicBool::new(false);
 static WATCHDOG_SPAWNED: AtomicBool = AtomicBool::new(false);
 static CLICKTHROUGH_RUNNING: AtomicBool = AtomicBool::new(false);
+static DOCK_VISIBLE: AtomicBool = AtomicBool::new(true);
 static PILL_LEFT: AtomicI32 = AtomicI32::new(0);
 static PILL_TOP: AtomicI32 = AtomicI32::new(0);
 static PILL_RIGHT: AtomicI32 = AtomicI32::new(0);
@@ -83,6 +90,19 @@ pub fn should_replace_taskbar() -> bool {
         std::env::var("PAVILION_KEEP_TASKBAR").ok().as_deref(),
         Some("1") | Some("true") | Some("yes")
     )
+}
+
+/// Auto-hide bottom dock is enabled by default; set `PAVILION_DOCK_AUTOHIDE=0` to pin it.
+pub fn should_autohide_dock() -> bool {
+    !matches!(
+        std::env::var("PAVILION_DOCK_AUTOHIDE").ok().as_deref(),
+        Some("0") | Some("false") | Some("no")
+    )
+}
+
+#[inline]
+pub fn is_dock_visible() -> bool {
+    DOCK_VISIBLE.load(Ordering::Relaxed)
 }
 
 /* -------------------------------------------------------------------------- */
@@ -330,21 +350,24 @@ pub fn register_appbars(
     top_h: i32,
     bottom_h: i32,
 ) {
-    let top_rect = RECT {
-        left: 0,
-        top: 0,
-        right: screen_w,
-        bottom: top_h,
-    };
-    let bottom_rect = RECT {
-        left: 0,
-        top: screen_h - bottom_h,
-        right: screen_w,
-        bottom: screen_h,
-    };
-
-    register_appbar(topbar_hwnd as HWND, ABE_TOP, top_rect);
-    register_appbar(dock_hwnd as HWND, ABE_BOTTOM, bottom_rect);
+    if top_h > 0 {
+        let top_rect = RECT {
+            left: 0,
+            top: 0,
+            right: screen_w,
+            bottom: top_h,
+        };
+        register_appbar(topbar_hwnd as HWND, ABE_TOP, top_rect);
+    }
+    if bottom_h > 0 {
+        let bottom_rect = RECT {
+            left: 0,
+            top: screen_h - bottom_h,
+            right: screen_w,
+            bottom: screen_h,
+        };
+        register_appbar(dock_hwnd as HWND, ABE_BOTTOM, bottom_rect);
+    }
 }
 
 fn remove_appbar(handle: isize) {
@@ -380,7 +403,7 @@ fn remove_appbars() {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Dock click-through                                                         */
+/* Dock click-through & auto-hide                                             */
 /* -------------------------------------------------------------------------- */
 
 pub fn start_dock_clickthrough(
@@ -389,6 +412,8 @@ pub fn start_dock_clickthrough(
     pill_top: i32,
     pill_right: i32,
     pill_bottom: i32,
+    screen_bottom: i32,
+    autohide: bool,
 ) {
     if CLICKTHROUGH_RUNNING.swap(true, Ordering::SeqCst) {
         return;
@@ -398,21 +423,62 @@ pub fn start_dock_clickthrough(
     PILL_RIGHT.store(pill_right, Ordering::SeqCst);
     PILL_BOTTOM.store(pill_bottom, Ordering::SeqCst);
 
+    let initial_visible = !autohide;
+    DOCK_VISIBLE.store(initial_visible, Ordering::SeqCst);
+    let _ = dock.emit("pavilion://dock-visibility", initial_visible);
     let _ = dock.set_ignore_cursor_events(true);
+
     thread::spawn(move || {
+        let mut visible = initial_visible;
         let mut interactive = false;
+        let mut leave_since: Option<Instant> = None;
+
         while CLICKTHROUGH_RUNNING.load(Ordering::Relaxed) {
             let mut cursor = POINT { x: 0, y: 0 };
             let ok = unsafe { GetCursorPos(&mut cursor) } != 0;
-            let inside = ok
-                && cursor.x >= PILL_LEFT.load(Ordering::Relaxed)
-                && cursor.x < PILL_RIGHT.load(Ordering::Relaxed)
-                && cursor.y >= PILL_TOP.load(Ordering::Relaxed)
-                && cursor.y < PILL_BOTTOM.load(Ordering::Relaxed);
-            if inside != interactive {
-                interactive = inside;
-                let _ = dock.set_ignore_cursor_events(!inside);
+
+            let left = PILL_LEFT.load(Ordering::Relaxed);
+            let right = PILL_RIGHT.load(Ordering::Relaxed);
+            let top = PILL_TOP.load(Ordering::Relaxed);
+            let bottom = PILL_BOTTOM.load(Ordering::Relaxed);
+
+            let inside_pill =
+                ok && cursor.x >= left && cursor.x < right && cursor.y >= top && cursor.y < bottom;
+
+            if autohide {
+                let at_bottom_edge = ok && cursor.y >= screen_bottom - DOCK_TRIGGER_EDGE_PX;
+                let near_pill = ok
+                    && cursor.x >= left - 18
+                    && cursor.x < right + 18
+                    && cursor.y >= top - 16
+                    && cursor.y <= screen_bottom;
+
+                if !visible {
+                    if at_bottom_edge {
+                        visible = true;
+                        leave_since = None;
+                        DOCK_VISIBLE.store(true, Ordering::Relaxed);
+                        let _ = dock.emit("pavilion://dock-visibility", true);
+                    }
+                } else if near_pill || at_bottom_edge {
+                    leave_since = None;
+                } else {
+                    let started = *leave_since.get_or_insert_with(Instant::now);
+                    if started.elapsed() >= DOCK_HIDE_DELAY {
+                        visible = false;
+                        leave_since = None;
+                        DOCK_VISIBLE.store(false, Ordering::Relaxed);
+                        let _ = dock.emit("pavilion://dock-visibility", false);
+                    }
+                }
             }
+
+            let should_interact = visible && inside_pill;
+            if should_interact != interactive {
+                interactive = should_interact;
+                let _ = dock.set_ignore_cursor_events(!should_interact);
+            }
+
             thread::sleep(Duration::from_millis(25));
         }
     });
