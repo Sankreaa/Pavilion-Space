@@ -2,8 +2,7 @@
 //! - replacing the native Windows taskbar (hide + watchdog restore on crash)
 //! - reserving screen edges through the AppBar API so maximized windows use
 //!   the work area instead of sitting underneath the top bar / dock
-//! - keeping the always-on-top overlays pinned to the screen edges (Windows
-//!   clamps topmost windows into the work area whenever that area changes)
+//! - keeping the always-on-top overlays pinned to the screen edges
 //! - launching real Windows apps / URIs from the dock
 //! - misc system actions (Show Desktop, quit confirmation)
 
@@ -62,8 +61,20 @@ struct OverlayTarget {
 static TOPBAR_TARGET: Mutex<Option<OverlayTarget>> = Mutex::new(None);
 static DOCK_TARGET: Mutex<Option<OverlayTarget>> = Mutex::new(None);
 
+#[inline]
 fn wide(text: &str) -> Vec<u16> {
     OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Zero-allocation comparison between a Win32 UTF-16 buffer and an ASCII literal.
+#[inline]
+fn utf16_eq_ascii(slice: &[u16], ascii: &str) -> bool {
+    let bytes = ascii.as_bytes();
+    slice.len() == bytes.len()
+        && slice
+            .iter()
+            .zip(bytes.iter())
+            .all(|(&w, &b)| w == b as u16)
 }
 
 /// Users can opt out of replacing the taskbar with `PAVILION_KEEP_TASKBAR=1`.
@@ -78,6 +89,7 @@ pub fn should_replace_taskbar() -> bool {
 /* Overlay geometry                                                           */
 /* -------------------------------------------------------------------------- */
 
+#[inline]
 fn move_window(target: &OverlayTarget) {
     if target.hwnd == 0 {
         return;
@@ -170,19 +182,21 @@ fn enforce_targets() {
 
 fn tray_windows() -> Vec<HWND> {
     unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> i32 {
-        let list = &mut *(lparam as *mut Vec<HWND>);
-        let mut buf = [0u16; 64];
+        let mut buf = [0u16; 32];
         let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         if len > 0 {
-            let class = String::from_utf16_lossy(&buf[..len as usize]);
-            if class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd" {
+            let slice = &buf[..len as usize];
+            if utf16_eq_ascii(slice, "Shell_TrayWnd")
+                || utf16_eq_ascii(slice, "Shell_SecondaryTrayWnd")
+            {
+                let list = &mut *(lparam as *mut Vec<HWND>);
                 list.push(hwnd);
             }
         }
         1
     }
 
-    let mut list: Vec<HWND> = Vec::new();
+    let mut list: Vec<HWND> = Vec::with_capacity(4);
     unsafe {
         EnumWindows(Some(collect), &mut list as *mut Vec<HWND> as LPARAM);
     }
@@ -229,9 +243,9 @@ pub fn start_shell_watcher() {
     }
     thread::spawn(|| {
         let mut tick: u32 = 0;
-        while WATCHER_RUNNING.load(Ordering::SeqCst) {
+        while WATCHER_RUNNING.load(Ordering::Relaxed) {
             enforce_targets();
-            if tick % TASKBAR_CHECK_EVERY == 0 && TASKBAR_HIDDEN.load(Ordering::SeqCst) {
+            if tick % TASKBAR_CHECK_EVERY == 0 && TASKBAR_HIDDEN.load(Ordering::Relaxed) {
                 hide_visible_tray_windows();
             }
             tick = tick.wrapping_add(1);
@@ -241,8 +255,7 @@ pub fn start_shell_watcher() {
 }
 
 /// Spawns a tiny copy of this executable that waits for our process to exit
-/// (even when it is killed abruptly, e.g. by the Tauri dev watcher) and then
-/// brings the native taskbar back.
+/// (even when it is killed abruptly) and then brings the native taskbar back.
 pub fn spawn_taskbar_watchdog() {
     if WATCHDOG_SPAWNED.swap(true, Ordering::SeqCst) {
         return;
@@ -309,9 +322,6 @@ fn register_appbar(hwnd: HWND, edge: u32, rect: RECT) -> bool {
     }
 }
 
-/// Reserves a band along the top (top bar) and bottom (dock) edges of the
-/// primary monitor so maximized windows stay clear of both overlays.
-/// All values are physical pixels.
 pub fn register_appbars(
     topbar_hwnd: isize,
     dock_hwnd: isize,
@@ -373,12 +383,6 @@ fn remove_appbars() {
 /* Dock click-through                                                         */
 /* -------------------------------------------------------------------------- */
 
-/// The dock overlay window is taller than the visible pill to leave room for
-/// tooltips and the hover lift. Only the pill rectangle (physical screen
-/// pixels) should capture the mouse; the rest of the window lets clicks pass
-/// to whatever window is underneath. We poll the cursor because an ignored
-/// window stops receiving mouse events entirely, so the webview cannot detect
-/// re-entry by itself.
 pub fn start_dock_clickthrough(
     dock: tauri::WebviewWindow,
     pill_left: i32,
@@ -397,7 +401,7 @@ pub fn start_dock_clickthrough(
     let _ = dock.set_ignore_cursor_events(true);
     thread::spawn(move || {
         let mut interactive = false;
-        while CLICKTHROUGH_RUNNING.load(Ordering::SeqCst) {
+        while CLICKTHROUGH_RUNNING.load(Ordering::Relaxed) {
             let mut cursor = POINT { x: 0, y: 0 };
             let ok = unsafe { GetCursorPos(&mut cursor) } != 0;
             let inside = ok
@@ -415,6 +419,7 @@ pub fn start_dock_clickthrough(
 }
 
 /// Perbarui batas horizontal pill dock (physical px) saat jumlah ikon berubah.
+#[inline]
 pub fn update_dock_pill_bounds(pill_left: i32, pill_right: i32) {
     PILL_LEFT.store(pill_left, Ordering::Relaxed);
     PILL_RIGHT.store(pill_right, Ordering::Relaxed);
@@ -520,9 +525,9 @@ pub fn has_open_explorer_window() -> bool {
         if IsWindowVisible(hwnd) == 0 {
             return 1;
         }
-        let mut buf = [0u16; 64];
+        let mut buf = [0u16; 32];
         let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == "CabinetWClass" {
+        if len > 0 && utf16_eq_ascii(&buf[..len as usize], "CabinetWClass") {
             *(lparam as *mut bool) = true;
             return 0;
         }
