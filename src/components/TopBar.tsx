@@ -5,18 +5,25 @@ import {
   BatteryFull,
   BatteryLow,
   BatteryMedium,
+  Bluetooth,
   Check,
   ChevronLeft,
   ChevronRight,
   Cpu,
   HardDrive,
+  Lock,
   Mic,
+  Monitor,
   Music,
+  PanelBottom,
   Pause,
   Play,
   Power,
+  Rocket,
+  Settings,
   SkipBack,
   SkipForward,
+  SlidersHorizontal,
   Volume1,
   Volume2,
   VolumeX,
@@ -54,6 +61,7 @@ type OpenPanel =
   | "monitor"
   | "volume"
   | "wifi"
+  | "control"
   | "calendar";
 
 const MENUS = ["File", "Edit", "View", "Apps"] as const;
@@ -158,6 +166,17 @@ export function TopBar() {
   const resetToToday = () => {
     const today = new Date();
     setCalMonth({ year: today.getFullYear(), month: today.getMonth() });
+  };
+
+  const toggleAutohide = () => {
+    const next = !autohide;
+    setAutohide(next);
+    void setAutohideDock(next);
+  };
+
+  const toggleAutostart = () => {
+    const next = !autostart;
+    void setAutostart(next).then(setAutostartState);
   };
 
   const runAndClose = (fn: () => void) => {
@@ -289,6 +308,15 @@ export function TopBar() {
           )}
           <button
             type="button"
+            className={`topbar__icon-btn${openPanel === "control" ? " is-active" : ""}`}
+            aria-label="Control Center"
+            title="Control Center"
+            onClick={() => togglePanel("control")}
+          >
+            <SlidersHorizontal size={13.5} strokeWidth={2.2} />
+          </button>
+          <button
+            type="button"
             className={`topbar__icon-btn topbar__clock-btn${
               openPanel === "calendar" ? " is-active" : ""
             }`}
@@ -370,26 +398,11 @@ export function TopBar() {
               style={{ left: 190 }}
               onClick={(e) => e.stopPropagation()}
             >
-              <button
-                type="button"
-                className="topbar-popover__item"
-                onClick={() => {
-                  const next = !autohide;
-                  setAutohide(next);
-                  void setAutohideDock(next);
-                }}
-              >
+              <button type="button" className="topbar-popover__item" onClick={toggleAutohide}>
                 <span>Auto-Hide Dock</span>
                 {autohide && <Check size={13} />}
               </button>
-              <button
-                type="button"
-                className="topbar-popover__item"
-                onClick={() => {
-                  const next = !autostart;
-                  void setAutostart(next).then(setAutostartState);
-                }}
-              >
+              <button type="button" className="topbar-popover__item" onClick={toggleAutostart}>
                 <span>Launch at Startup</span>
                 {autostart && <Check size={13} />}
               </button>
@@ -585,7 +598,7 @@ export function TopBar() {
           {openPanel === "volume" && (
             <div
               className="topbar-popover topbar-popover--right"
-              style={{ right: 110, width: 220 }}
+              style={{ right: 130, width: 220 }}
               onClick={(e) => e.stopPropagation()}
             >
               <div className="topbar-popover__header">
@@ -616,7 +629,7 @@ export function TopBar() {
           {openPanel === "wifi" && (
             <div
               className="topbar-popover topbar-popover--right"
-              style={{ right: 155, width: 220 }}
+              style={{ right: 175, width: 220 }}
               onClick={(e) => e.stopPropagation()}
             >
               <div className="topbar-popover__header">
@@ -634,6 +647,128 @@ export function TopBar() {
               >
                 Network Settings...
               </button>
+            </div>
+          )}
+
+          {openPanel === "control" && (
+            <div
+              className="topbar-popover topbar-popover--right topbar-control"
+              style={{ right: 12, width: 286 }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="topbar-control__grid">
+                <button
+                  type="button"
+                  className={`topbar-control__tile${status.wifiSsid ? " is-on" : ""}`}
+                  onClick={() => runAndClose(() => launchDockApp("wifi-settings"))}
+                >
+                  <span className="topbar-control__badge">
+                    {status.wifiSsid ? <Wifi size={15} /> : <WifiOff size={15} />}
+                  </span>
+                  <span className="topbar-control__info">
+                    <span className="topbar-control__name">Wi-Fi</span>
+                    <span className="topbar-control__sub">
+                      {status.wifiSsid ?? "Disconnected"}
+                    </span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  className="topbar-control__tile"
+                  onClick={() => runAndClose(() => launchDockApp("bluetooth-settings"))}
+                >
+                  <span className="topbar-control__badge">
+                    <Bluetooth size={15} />
+                  </span>
+                  <span className="topbar-control__info">
+                    <span className="topbar-control__name">Bluetooth</span>
+                    <span className="topbar-control__sub">Settings</span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  className={`topbar-control__tile${autohide ? " is-on" : ""}`}
+                  onClick={toggleAutohide}
+                >
+                  <span className="topbar-control__badge">
+                    <PanelBottom size={15} />
+                  </span>
+                  <span className="topbar-control__info">
+                    <span className="topbar-control__name">Auto-Hide</span>
+                    <span className="topbar-control__sub">{autohide ? "On" : "Off"}</span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  className={`topbar-control__tile${autostart ? " is-on" : ""}`}
+                  onClick={toggleAutostart}
+                >
+                  <span className="topbar-control__badge">
+                    <Rocket size={15} />
+                  </span>
+                  <span className="topbar-control__info">
+                    <span className="topbar-control__name">Startup</span>
+                    <span className="topbar-control__sub">{autostart ? "Enabled" : "Off"}</span>
+                  </span>
+                </button>
+              </div>
+
+              <div className="topbar-control__card">
+                <div className="topbar-control__card-head">
+                  <span>Sound</span>
+                  <span className="topbar-control__sub">
+                    {status.muted ? "Muted" : `${status.volumePercent}%`}
+                  </span>
+                </div>
+                <div className="topbar-popover__slider-row">
+                  <button
+                    type="button"
+                    className="topbar-popover__mini-btn"
+                    onClick={toggleMute}
+                    title={status.muted ? "Unmute" : "Mute"}
+                  >
+                    {renderVolumeIcon()}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={status.muted ? 0 : status.volumePercent}
+                    onChange={(e) => setVolume(Number(e.target.value))}
+                    className="topbar-slider"
+                  />
+                </div>
+              </div>
+
+              <div className="topbar-control__actions">
+                <button
+                  type="button"
+                  className="topbar-control__action"
+                  onClick={() => runAndClose(() => launchDockApp("display-settings"))}
+                >
+                  <Monitor size={13} />
+                  <span>Display</span>
+                </button>
+                <button
+                  type="button"
+                  className="topbar-control__action"
+                  onClick={() => runAndClose(() => launchDockApp("settings"))}
+                >
+                  <Settings size={13} />
+                  <span>Settings</span>
+                </button>
+                <button
+                  type="button"
+                  className="topbar-control__action"
+                  onClick={() => runAndClose(() => launchDockApp("lock"))}
+                >
+                  <Lock size={13} />
+                  <span>Lock</span>
+                </button>
+              </div>
             </div>
           )}
 
