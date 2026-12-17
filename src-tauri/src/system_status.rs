@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::mem::zeroed;
 use std::os::windows::ffi::OsStrExt;
@@ -6,6 +7,9 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
+use sysinfo::{
+    MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, System, MINIMUM_CPU_UPDATE_INTERVAL,
+};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::System::Com::{
@@ -32,6 +36,20 @@ pub struct SystemStatus {
     pub wifi_signal: Option<u8>,
 }
 
+#[derive(Serialize, Clone)]
+pub struct ProcessMemInfo {
+    pub name: String,
+    pub memory_bytes: u64,
+}
+
+#[derive(Serialize, Clone)]
+pub struct SystemMonitorStats {
+    pub cpu_percent: f32,
+    pub mem_used_bytes: u64,
+    pub mem_total_bytes: u64,
+    pub top_processes: Vec<ProcessMemInfo>,
+}
+
 #[derive(Clone, Default)]
 struct CachedWifi {
     ssid: Option<String>,
@@ -39,6 +57,7 @@ struct CachedWifi {
 }
 
 static WIFI_CACHE: OnceLock<Mutex<CachedWifi>> = OnceLock::new();
+static SYS_MONITOR: OnceLock<Mutex<Option<System>>> = OnceLock::new();
 
 #[inline]
 fn wide(text: &str) -> Vec<u16> {
@@ -168,6 +187,83 @@ pub fn set_volume(percent: u8) -> Result<SystemStatus, String> {
         }
     }
     Ok(read_system_status())
+}
+
+/* -------------------------------------------------------------------------- */
+/* On-Demand System Monitor (CPU, RAM, Top 3 RAM apps)                        */
+/* -------------------------------------------------------------------------- */
+
+fn clean_process_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(stripped) = trimmed
+        .strip_suffix(".exe")
+        .or_else(|| trimmed.strip_suffix(".EXE"))
+    {
+        stripped.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn read_system_monitor() -> SystemMonitorStats {
+    let cell = SYS_MONITOR.get_or_init(|| Mutex::new(None));
+    let mut guard = match cell.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+
+    if guard.is_none() {
+        if let Ok(mut sys) = System::new() {
+            sys.refresh_cpu_usage();
+            std::thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL);
+            *guard = Some(sys);
+        }
+    }
+
+    let Some(sys) = guard.as_mut() else {
+        return SystemMonitorStats {
+            cpu_percent: 0.0,
+            mem_used_bytes: 0,
+            mem_total_bytes: 0,
+            top_processes: Vec::new(),
+        };
+    };
+
+    sys.refresh_cpu_usage();
+    sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_memory(),
+    );
+
+    let mut by_app: HashMap<String, u64> = HashMap::new();
+    for proc_ in sys.processes().values() {
+        let mem = proc_.memory();
+        if mem == 0 {
+            continue;
+        }
+        let raw_name = proc_.name().to_string_lossy();
+        let name = clean_process_name(&raw_name);
+        if name.is_empty() {
+            continue;
+        }
+        *by_app.entry(name).or_insert(0) += mem;
+    }
+
+    let mut ranked: Vec<ProcessMemInfo> = by_app
+        .into_iter()
+        .map(|(name, memory_bytes)| ProcessMemInfo { name, memory_bytes })
+        .collect();
+    ranked.sort_unstable_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes));
+    ranked.truncate(3);
+
+    SystemMonitorStats {
+        cpu_percent: sys.global_cpu_usage().clamp(0.0, 100.0),
+        mem_used_bytes: sys.used_memory(),
+        mem_total_bytes: sys.total_memory(),
+        top_processes: ranked,
+    }
 }
 
 /* -------------------------------------------------------------------------- */
