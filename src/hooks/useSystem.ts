@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export interface NetworkStats {
   downBps: number;
@@ -41,6 +42,28 @@ const PREVIEW_STATS: NetworkStats = {
 };
 
 const PREVIEW_TITLE = "Nautilus";
+const PREVIEW_RUNNING: ReadonlySet<string> = new Set(["chat"]);
+const EMPTY_RUNNING: ReadonlySet<string> = new Set();
+
+function mapNetworkStats(raw: RawNetworkStats): NetworkStats {
+  return {
+    downBps: raw.down_bps,
+    upBps: raw.up_bps,
+    totalBytes: raw.total_bytes,
+  };
+}
+
+function mapTaskbarItems(raw: RawTaskbarItem[]): TaskbarItem[] {
+  return raw.map((item) => ({
+    id: item.id,
+    label: item.label,
+    target: item.target,
+    iconDataUrl: item.icon_data_url,
+    running: item.running,
+    pinned: item.pinned,
+    hwnd: item.hwnd,
+  }));
+}
 
 export function useNetworkStats(): NetworkStats {
   const [stats, setStats] = useState<NetworkStats>(PREVIEW_STATS);
@@ -49,27 +72,27 @@ export function useNetworkStats(): NetworkStats {
     if (!isTauri()) return;
 
     let cancelled = false;
+    let unlisten: UnlistenFn | null = null;
 
-    const tick = async () => {
-      try {
-        const raw = await invoke<RawNetworkStats>("network_stats");
-        if (!cancelled) {
-          setStats({
-            downBps: raw.down_bps,
-            upBps: raw.up_bps,
-            totalBytes: raw.total_bytes,
-          });
-        }
-      } catch {
-        // Keep the last known values if the poll fails.
+    void invoke<RawNetworkStats>("network_stats")
+      .then((raw) => {
+        if (!cancelled) setStats(mapNetworkStats(raw));
+      })
+      .catch(() => {});
+
+    void listen<RawNetworkStats>("pavilion://network", (event) => {
+      if (!cancelled) setStats(mapNetworkStats(event.payload));
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
       }
-    };
+    });
 
-    void tick();
-    const id = window.setInterval(tick, 1000);
     return () => {
       cancelled = true;
-      window.clearInterval(id);
+      if (unlisten) unlisten();
     };
   }, []);
 
@@ -83,58 +106,36 @@ export function useActiveWindowTitle(): string {
     if (!isTauri()) return;
 
     let cancelled = false;
+    let unlisten: UnlistenFn | null = null;
 
-    const tick = async () => {
-      try {
-        const next = await invoke<string>("active_window");
+    void invoke<string>("active_window")
+      .then((next) => {
         if (!cancelled && next) setTitle(next);
-      } catch {
-        // Ignore transient Win32 query failures.
-      }
-    };
+      })
+      .catch(() => {});
 
-    void tick();
-    const id = window.setInterval(tick, 800);
+    void listen<string>("pavilion://active-window", (event) => {
+      if (!cancelled && event.payload) setTitle(event.payload);
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
     return () => {
       cancelled = true;
-      window.clearInterval(id);
+      if (unlisten) unlisten();
     };
   }, []);
 
   return title;
 }
 
-/** Dock ids of running apps. Falls back to the reference "Chat is open" in preview. */
-const PREVIEW_RUNNING = ["chat"];
-
+/** Static preview fallback; no polling in Tauri mode because `useTaskbarItems` handles running state. */
 export function useRunningDockApps(): ReadonlySet<string> {
-  const [running, setRunning] = useState<ReadonlySet<string>>(
-    () => new Set(PREVIEW_RUNNING),
-  );
-
-  useEffect(() => {
-    if (!isTauri()) return;
-
-    let cancelled = false;
-
-    const tick = async () => {
-      try {
-        const ids = await invoke<string[]>("running_apps");
-        if (!cancelled) setRunning(new Set(ids));
-      } catch {
-        // Keep the last known set if the poll fails.
-      }
-    };
-
-    void tick();
-    const id = window.setInterval(tick, 2000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(id);
-    };
-  }, []);
-
-  return running;
+  return isTauri() ? EMPTY_RUNNING : PREVIEW_RUNNING;
 }
 
 export function useTaskbarItems(): TaskbarItem[] | null {
@@ -144,33 +145,27 @@ export function useTaskbarItems(): TaskbarItem[] | null {
     if (!isTauri()) return;
 
     let cancelled = false;
+    let unlisten: UnlistenFn | null = null;
 
-    const tick = async () => {
-      try {
-        const raw = await invoke<RawTaskbarItem[]>("taskbar_items");
-        if (!cancelled) {
-          setItems(
-            raw.map((item) => ({
-              id: item.id,
-              label: item.label,
-              target: item.target,
-              iconDataUrl: item.icon_data_url,
-              running: item.running,
-              pinned: item.pinned,
-              hwnd: item.hwnd,
-            })),
-          );
-        }
-      } catch {
-        // Keep the last known list if the poll fails.
+    void invoke<RawTaskbarItem[]>("taskbar_items")
+      .then((raw) => {
+        if (!cancelled) setItems(mapTaskbarItems(raw));
+      })
+      .catch(() => {});
+
+    void listen<RawTaskbarItem[]>("pavilion://taskbar", (event) => {
+      if (!cancelled) setItems(mapTaskbarItems(event.payload));
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
       }
-    };
+    });
 
-    void tick();
-    const id = window.setInterval(tick, 1500);
     return () => {
       cancelled = true;
-      window.clearInterval(id);
+      if (unlisten) unlisten();
     };
   }, []);
 
