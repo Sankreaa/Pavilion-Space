@@ -19,6 +19,8 @@ export interface SystemStatus {
   muted: boolean;
   batteryPercent: number | null;
   batteryCharging: boolean;
+  wifiSsid: string | null;
+  wifiSignal: number | null;
 }
 
 interface RawSystemStatus {
@@ -26,6 +28,8 @@ interface RawSystemStatus {
   muted: boolean;
   battery_percent: number | null;
   battery_charging: boolean;
+  wifi_ssid: string | null;
+  wifi_signal: number | null;
 }
 
 export interface TaskbarItem {
@@ -52,7 +56,6 @@ interface RawTaskbarItem {
 
 export type DockAction = "minimized" | "restored" | "focused" | "launched";
 
-/** Values shown in the browser design preview (matching the reference). */
 const PREVIEW_STATS: NetworkStats = {
   downBps: 15.9 * 1024,
   upBps: 0,
@@ -64,6 +67,8 @@ const PREVIEW_STATUS: SystemStatus = {
   muted: false,
   batteryPercent: 100,
   batteryCharging: false,
+  wifiSsid: "Pavilion Wi-Fi",
+  wifiSignal: 92,
 };
 
 const PREVIEW_TITLE = "Nautilus";
@@ -84,6 +89,8 @@ function mapSystemStatus(raw: RawSystemStatus): SystemStatus {
     muted: raw.muted,
     batteryPercent: raw.battery_percent,
     batteryCharging: raw.battery_charging,
+    wifiSsid: raw.wifi_ssid,
+    wifiSignal: raw.wifi_signal,
   };
 }
 
@@ -118,11 +125,8 @@ export function useNetworkStats(): NetworkStats {
     void listen<RawNetworkStats>("pavilion://network", (event) => {
       if (!cancelled) setStats(mapNetworkStats(event.payload));
     }).then((fn) => {
-      if (cancelled) {
-        fn();
-      } else {
-        unlisten = fn;
-      }
+      if (cancelled) fn();
+      else unlisten = fn;
     });
 
     return () => {
@@ -152,11 +156,8 @@ export function useSystemStatus(): SystemStatus {
     void listen<RawSystemStatus>("pavilion://system-status", (event) => {
       if (!cancelled) setStatus(mapSystemStatus(event.payload));
     }).then((fn) => {
-      if (cancelled) {
-        fn();
-      } else {
-        unlisten = fn;
-      }
+      if (cancelled) fn();
+      else unlisten = fn;
     });
 
     return () => {
@@ -171,6 +172,64 @@ export function useSystemStatus(): SystemStatus {
 export function toggleMute(): void {
   if (!isTauri()) return;
   void invoke("toggle_mute").catch(() => {});
+}
+
+export function setVolume(percent: number): void {
+  if (!isTauri()) return;
+  void invoke("set_volume", { percent: Math.max(0, Math.min(100, Math.round(percent))) }).catch(
+    () => {},
+  );
+}
+
+export function setTopbarExpanded(expanded: boolean): void {
+  if (!isTauri()) return;
+  void invoke("set_topbar_expanded", { expanded }).catch(() => {});
+}
+
+export function setDockMenuOpen(open: boolean): void {
+  if (!isTauri()) return;
+  void invoke("set_dock_menu_open", { open }).catch(() => {});
+}
+
+export async function getAutohideDock(): Promise<boolean> {
+  if (!isTauri()) return true;
+  try {
+    return await invoke<boolean>("get_autohide_dock");
+  } catch {
+    return true;
+  }
+}
+
+export async function setAutohideDock(enabled: boolean): Promise<boolean> {
+  if (!isTauri()) return enabled;
+  try {
+    return await invoke<boolean>("set_autohide_dock", { enabled });
+  } catch {
+    return enabled;
+  }
+}
+
+export async function getAutostart(): Promise<boolean> {
+  if (!isTauri()) return false;
+  try {
+    return await invoke<boolean>("get_autostart");
+  } catch {
+    return false;
+  }
+}
+
+export async function setAutostart(enabled: boolean): Promise<boolean> {
+  if (!isTauri()) return enabled;
+  try {
+    return await invoke<boolean>("set_autostart", { enabled });
+  } catch {
+    return false;
+  }
+}
+
+export function closeWindow(hwnd: number): void {
+  if (!isTauri()) return;
+  void invoke("close_window", { hwnd }).catch(() => {});
 }
 
 export function useActiveWindowTitle(): string {
@@ -191,11 +250,8 @@ export function useActiveWindowTitle(): string {
     void listen<string>("pavilion://active-window", (event) => {
       if (!cancelled && event.payload) setTitle(event.payload);
     }).then((fn) => {
-      if (cancelled) {
-        fn();
-      } else {
-        unlisten = fn;
-      }
+      if (cancelled) fn();
+      else unlisten = fn;
     });
 
     return () => {
@@ -207,7 +263,6 @@ export function useActiveWindowTitle(): string {
   return title;
 }
 
-/** Auto-hide visibility state for the dock (always visible in browser preview). */
 export function useDockVisible(): boolean {
   const [visible, setVisible] = useState<boolean>(() => !isTauri());
 
@@ -226,11 +281,8 @@ export function useDockVisible(): boolean {
     void listen<boolean>("pavilion://dock-visibility", (event) => {
       if (!cancelled) setVisible(event.payload);
     }).then((fn) => {
-      if (cancelled) {
-        fn();
-      } else {
-        unlisten = fn;
-      }
+      if (cancelled) fn();
+      else unlisten = fn;
     });
 
     return () => {
@@ -242,7 +294,6 @@ export function useDockVisible(): boolean {
   return visible;
 }
 
-/** Static preview fallback; no polling in Tauri mode because `useTaskbarItems` handles running state. */
 export function useRunningDockApps(): ReadonlySet<string> {
   return isTauri() ? EMPTY_RUNNING : PREVIEW_RUNNING;
 }
@@ -265,11 +316,8 @@ export function useTaskbarItems(): TaskbarItem[] | null {
     void listen<RawTaskbarItem[]>("pavilion://taskbar", (event) => {
       if (!cancelled) setItems(mapTaskbarItems(event.payload));
     }).then((fn) => {
-      if (cancelled) {
-        fn();
-      } else {
-        unlisten = fn;
-      }
+      if (cancelled) fn();
+      else unlisten = fn;
     });
 
     return () => {
@@ -301,7 +349,6 @@ export async function activateTaskbarItem(
   }
 }
 
-/** Launch the real Windows app / system action behind a dock item. */
 export function launchDockApp(id: string): void {
   if (!isTauri()) return;
   void invoke("launch_dock_app", { id }).catch((error) => {
@@ -309,7 +356,6 @@ export function launchDockApp(id: string): void {
   });
 }
 
-/** Ask the native shell to confirm quitting (restores the Windows taskbar). */
 export function quitPavilion(): void {
   if (!isTauri()) return;
   void invoke("quit_app").catch(() => {});
