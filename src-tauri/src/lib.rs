@@ -240,8 +240,13 @@ fn taskbar_items() -> Vec<taskbar::TaskbarItem> {
 }
 
 #[tauri::command]
-fn activate_taskbar_item(target: String, hwnd: Option<isize>) -> Result<(), String> {
-    taskbar::activate_item(&target, hwnd)
+fn activate_taskbar_item(
+    target: String,
+    hwnd: Option<isize>,
+    icon_x: Option<i32>,
+    icon_y: Option<i32>,
+) -> Result<String, String> {
+    taskbar::activate_item(&target, hwnd, icon_x, icon_y).map(str::to_string)
 }
 
 #[tauri::command]
