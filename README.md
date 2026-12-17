@@ -1,52 +1,45 @@
 # Pavilion Space
 
-Custom desktop shell for Windows — a macOS-inspired **top bar** and **floating dock**, built with Tauri v2 + React + TypeScript.
+Custom desktop shell for Windows — a macOS-inspired **top bar** and **floating auto-hide dock**, built with Tauri v2 + React + TypeScript + Rust.
 
-## Status
+## Features
 
-Milestone 1 (prototype running as a real Windows shell overlay):
+- **Top bar:**
+  - Power button (quit with native confirmation dialog and automatic Windows taskbar restoration).
+  - Live active window title (`GetForegroundWindow`) and global menu (`File / Edit / View / Apps`).
+  - Live network speed and total session transfer (`sysinfo`).
+  - Live Windows master volume with **click-to-mute toggle** (Core Audio `IAudioEndpointVolume`).
+  - Live battery percentage and charging indicator (`GetSystemPowerStatus`, automatically hidden on desktop PCs without a battery).
+  - Live date & clock.
+- **Dynamic Auto-Hide Dock:**
+  - Automatically mirrors your **pinned Windows Taskbar shortcuts** (`User Pinned\TaskBar`) and **running Win32 & Microsoft Store (UWP) apps** (`EnumWindows` + `EnumChildWindows` + `GetApplicationUserModelId`).
+  - Extracts crisp 64×64 native Windows icons via `IShellItemImageFactory` (with `SHGetFileInfoW` fallback and in-memory caching).
+  - Clicking an icon focuses/restores its running window or launches the app/UWP package; running apps display a glowing indicator dot.
+  - Dedicated **Recycle Bin** icon pinned to the right edge behind a macOS-style divider.
+  - **Auto-hide enabled by default:** smoothly slides away after 420 ms when the cursor leaves, reveals when touching the bottom edge of the monitor, stays 100% click-through while hidden, and frees the bottom work area so maximized windows fill the screen.
+- **Native Windows Taskbar Replacement:**
+  - Hides `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` while running and restores them cleanly on exit (including abrupt termination/restarts via a lightweight watchdog process).
+  - Reserves screen edges via the Win32 **AppBar** API (`ABE_TOP` 30 px; `ABE_BOTTOM` 64 px when auto-hide is disabled).
+- **Event-Driven Rust Architecture:**
+  - A single Rust background monitor pushes Tauri events (`pavilion://active-window`, `pavilion://network`, `pavilion://system-status`, `pavilion://taskbar`, `pavilion://dock-visibility`) **only when state changes** — zero JS `setInterval` polling and zero redundant IPC serialization when idle.
+  - Optimized release profile (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).
 
-- Top bar: power button (quit with confirmation, restores the Windows taskbar), active window title, global menu (`File / Edit / View / Apps`), status cluster (recording dot, live network speed + total usage, mic, Wi-Fi, volume, battery, date, time).
-- Dock: floating black pill with 12 rounded-square app icons, hover lift + tooltip, running indicator dot, click bounce.
-- Native Windows taskbar replaced by default: hidden while Pavilion Space runs and restored on exit (including crash / dev restart via a tiny watchdog process).
-- Work area reserved through the Win32 **AppBar** API (`ABE_TOP` 30 px, `ABE_BOTTOM` 64 px = visible dock pill + bottom margin) so maximized windows fill the screen right down to the top of the dock.
-- Dock items launch real Windows apps / URIs and show a running dot based on live processes.
-- Real data via Tauri commands (Rust):
-  - `network_stats` — live download/upload speed and total bytes using `sysinfo`.
-  - `active_window` — foreground window title using Win32 `GetForegroundWindow`.
-  - `running_apps` — which dock apps are currently running.
-  - `launch_dock_app` — launch the app / system action behind a dock item (also `Win+D` for Show Desktop).
-  - `quit_app` — confirmation dialog + clean exit.
-- Clock & date are live in the UI.
+## Environment Variables
 
-### Dock → Windows mapping
-
-| Dock item | Action |
+| Variable | Effect |
 | --- | --- |
-| Browser | Open `https://www.google.com/` in the default browser |
-| Calendar | `outlookcal:` (fallbacks: Calendar / new Outlook) |
-| Files | `explorer.exe` |
-| Store | `ms-windows-store:` |
-| Notes | `notepad.exe` |
-| Tasks | Microsoft To Do via `shell:AppsFolder` (fallback `ms-todo:`) |
-| Terminal | Windows Terminal `wt.exe` (fallback PowerShell) |
-| Settings | `ms-settings:` |
-| Chat | WhatsApp `whatsapp:` (fallback Start app) |
-| Games | Steam `steam:` (fallback Xbox app) |
-| Show Desktop | `Win+D` |
-| Trash | `explorer.exe shell:RecycleBinFolder` |
+| `PAVILION_KEEP_TASKBAR=1` | Keep the native Windows taskbar visible (no AppBar registered). |
+| `PAVILION_DOCK_AUTOHIDE=0` | Disable dock auto-hide (dock stays permanently visible and reserves `ABE_BOTTOM` work area). |
 
-Set `PAVILION_KEEP_TASKBAR=1` when starting the app to keep the native taskbar visible (dock then sits above it and no AppBar is registered).
-
-## Screens / entry points
+## Screens / Entry Points
 
 | Entry | Purpose |
 | --- | --- |
-| `index.html` (`src/preview.tsx`) | Browser design preview (reference canvas + top bar + dock) |
+| `index.html` (`src/preview.tsx`) | Browser design preview (reference canvas + static top bar & dock) |
 | `topbar.html` (`src/windows/topbar.tsx`) | Transparent overlay window: top bar |
 | `dock.html` (`src/windows/dock.tsx`) | Transparent overlay window: dock |
 
-In the browser preview the Tauri API is not available, so the UI falls back to reference values (`15.9 KB/s Σ 3.59 GB`, title `Nautilus`).
+In the browser preview the Tauri API is not available, so the UI falls back to static reference data (`15.9 KB/s Σ 3.59 GB`, title `Nautilus`, 12 reference dock icons).
 
 ## Development
 
@@ -59,40 +52,41 @@ npm run dev
 # Run as real overlay windows on Windows (Tauri)
 npm run app:dev
 
-# Production build
+# Optimized production build (LTO + strip)
 npm run build
 npm run app:build
 ```
 
 Requirements for the Tauri app: Rust (MSVC toolchain), Visual Studio C++ Build Tools, WebView2 runtime (pre-installed on Windows 11).
 
-## How the overlay works
+## Architecture Overview
 
-`src-tauri/src/lib.rs` creates two borderless, transparent, always-on-top windows at startup; `src-tauri/src/shell.rs` contains the Win32 integration:
-
-- `topbar` — full monitor width, `30` logical px tall (exact physical pixels), at the top edge.
-- `dock` — `600×104` logical px window, centered horizontally, `8` logical px above the bottom edge. Only the `56px` visible pill (plus margin → `64px`) is reserved in the work area; the transparent headroom above the pill is click-through so maximized apps extend down to the pill and stay clickable.
-- The native taskbar (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`) is hidden while running; the work area is reserved with two AppBars on the overlay HWNDs. A watcher thread keeps the overlays pinned to their exact rectangles (Windows clamps topmost windows when the work area changes) and re-hides the taskbar if Explorer brings it back.
-- On normal exit the AppBars are removed and the taskbar is shown again. A watchdog copy of the executable waits for the main process (even if killed abruptly) and restores the taskbar.
+- `src-tauri/src/lib.rs` — Creates the borderless, transparent, always-on-top overlay windows, runs the unified event-driven system monitor, and registers Tauri commands (`network_stats`, `active_window`, `dock_visible`, `get_system_status`, `toggle_mute`, `taskbar_items`, `activate_taskbar_item`, `launch_dock_app`, `quit_app`).
+- `src-tauri/src/shell.rs` — Win32 integration: zero-allocation tray hiding & watchdog restore, AppBar work-area reservation, dynamic click-through bounds, and auto-hide cursor state machine.
+- `src-tauri/src/taskbar.rs` — Reads pinned Taskbar `.lnk` shortcuts and running Win32/UWP windows, resolves UWP AUMIDs, extracts & caches 64×64 PNG icons, computes change fingerprints, and activates/launches apps.
+- `src-tauri/src/system_status.rs` — Reads Windows battery status (`GetSystemPowerStatus`) and master volume/mute state (`IAudioEndpointVolume`).
 
 ## Roadmap
 
-- [x] Design tokens + top bar & dock UI from reference
+- [x] Design tokens + top bar & dock UI
 - [x] Browser preview page
 - [x] Tauri transparent overlay windows
-- [x] Live clock, network stats, active window title
-- [x] Wire dock icons to launch/focus real apps (+ running indicators)
-- [x] Hide native taskbar / AppBar reservation + DPI handling
-- [ ] Click-through transparent areas outside the dock pill
-- [ ] Hover/active menu behavior for top bar
+- [x] Hide native taskbar / AppBar reservation + DPI handling + watchdog restore
+- [x] Click-through transparent areas outside the dock pill
+- [x] Dynamic Windows Taskbar & Microsoft Store (UWP) icons + Recycle Bin
+- [x] Smooth auto-hide bottom dock
+- [x] Live network stats, active window title, battery status, and volume/mute control
+- [x] Event-driven Rust monitor (zero JS polling) & LTO release optimization
+- [ ] Fullscreen app detection (auto-pause top bar & dock trigger during games/videos)
+- [ ] Hover/active dropdown menus for top bar & right-click context menu on dock
 - [ ] Multi-monitor support
 - [ ] Settings window, theme JSON/CSS, widgets
 - [ ] Installer / MSIX packaging & code signing
 
-## Design reference
+## Design Reference
 
-- Top bar: `30px` black bar, white Inter SemiBold text. Left: power `13px`, app name bold, menus. Right: green `7px` dot, `ArrowDownUp` + speed + `Σ` total, orange mic, Wi-Fi, volume, battery, `MMM d`, `h:mm AM`.
-- Dock: black pill `radius 18px`, `40px` icons, `10px` radius, `6px` gap, centered at bottom. Running indicator: `4px` white dot below icon.
+- Top bar: `30px` black bar, white Inter SemiBold text. Left: power `13px`, app name bold, menus. Right: green `7px` dot, `ArrowDownUp` + speed + `Σ` total, orange mic, Wi-Fi, volume/mute, battery, `MMM d`, `h:mm AM`.
+- Dock: black pill `radius 18px`, `40px` icons, `10px` radius, `6px` gap, centered at bottom, subtle divider + Recycle Bin on the right. Running indicator: `4px` white dot below icon.
 - Palette: pink `#ff8ac7`, cyan `#55c6f6`, yellow `#ffe34d`, ink `#1b3a5b`.
 
 ## License
