@@ -1,11 +1,9 @@
 //! Win32 integration for Pavilion Space:
 //! - replacing the native Windows taskbar (hide + watchdog restore on crash)
-//! - reserving screen edges through the AppBar API so maximized windows use
-//!   the work area instead of sitting underneath the top bar / dock
-//! - keeping the always-on-top overlays pinned to the screen edges
-//! - smooth auto-hide + click-through for the bottom dock
-//! - launching real Windows apps / URIs from the dock
-//! - misc system actions (Show Desktop, quit confirmation)
+//! - reserving screen edges through the AppBar API
+//! - keeping always-on-top overlays pinned across primary & secondary monitors
+//! - smooth auto-hide + click-through + fullscreen pause
+//! - launching system tools, closing windows, quit confirmation
 
 use std::ffi::OsStr;
 use std::mem::size_of;
@@ -30,27 +28,28 @@ use windows_sys::Win32::UI::Shell::{
     ABM_SETPOS, APPBARDATA,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetCursorPos, GetWindowRect, IsWindow, IsWindowVisible, MessageBoxW,
-    SetWindowPos, ShowWindow, IDOK, MB_ICONQUESTION, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, MessageBoxW, PostMessageW, SetWindowPos,
+    ShowWindow, IDOK, MB_ICONQUESTION, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_CLOSE,
 };
 
 const WATCHDOG_FLAG: &str = "--pavilion-restore-taskbar-watchdog";
 
-/// How often the overlays are re-pinned to their target rectangles.
 const LAYOUT_TICK: Duration = Duration::from_millis(120);
-/// Every Nth layout tick also makes sure the native taskbar stays hidden.
 const TASKBAR_CHECK_EVERY: u32 = 6;
-/// Grace delay before hiding the dock after the cursor leaves it.
 const DOCK_HIDE_DELAY: Duration = Duration::from_millis(420);
-/// Bottom screen-edge trigger thickness in physical pixels.
 const DOCK_TRIGGER_EDGE_PX: i32 = 4;
 
 static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static WATCHER_RUNNING: AtomicBool = AtomicBool::new(false);
 static WATCHDOG_SPAWNED: AtomicBool = AtomicBool::new(false);
 static CLICKTHROUGH_RUNNING: AtomicBool = AtomicBool::new(false);
+static DOCK_AUTOHIDE: AtomicBool = AtomicBool::new(true);
 static DOCK_VISIBLE: AtomicBool = AtomicBool::new(true);
+static DOCK_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+static FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 static PILL_LEFT: AtomicI32 = AtomicI32::new(0);
 static PILL_TOP: AtomicI32 = AtomicI32::new(0);
 static PILL_RIGHT: AtomicI32 = AtomicI32::new(0);
@@ -67,6 +66,7 @@ struct OverlayTarget {
 
 static TOPBAR_TARGET: Mutex<Option<OverlayTarget>> = Mutex::new(None);
 static DOCK_TARGET: Mutex<Option<OverlayTarget>> = Mutex::new(None);
+static EXTRA_TOPBARS: Mutex<Vec<OverlayTarget>> = Mutex::new(Vec::new());
 
 #[inline]
 fn wide(text: &str) -> Vec<u16> {
@@ -84,7 +84,6 @@ fn utf16_eq_ascii(slice: &[u16], ascii: &str) -> bool {
             .all(|(&w, &b)| w == b as u16)
 }
 
-/// Users can opt out of replacing the taskbar with `PAVILION_KEEP_TASKBAR=1`.
 pub fn should_replace_taskbar() -> bool {
     !matches!(
         std::env::var("PAVILION_KEEP_TASKBAR").ok().as_deref(),
@@ -92,17 +91,35 @@ pub fn should_replace_taskbar() -> bool {
     )
 }
 
-/// Auto-hide bottom dock is enabled by default; set `PAVILION_DOCK_AUTOHIDE=0` to pin it.
-pub fn should_autohide_dock() -> bool {
-    !matches!(
+pub fn init_autohide_dock() -> bool {
+    let enabled = !matches!(
         std::env::var("PAVILION_DOCK_AUTOHIDE").ok().as_deref(),
         Some("0") | Some("false") | Some("no")
-    )
+    );
+    DOCK_AUTOHIDE.store(enabled, Ordering::SeqCst);
+    enabled
+}
+
+#[inline]
+pub fn is_autohide_dock() -> bool {
+    DOCK_AUTOHIDE.load(Ordering::Relaxed)
+}
+
+pub fn set_autohide_dock(enabled: bool) {
+    DOCK_AUTOHIDE.store(enabled, Ordering::SeqCst);
+    if !enabled {
+        DOCK_VISIBLE.store(true, Ordering::SeqCst);
+    }
 }
 
 #[inline]
 pub fn is_dock_visible() -> bool {
     DOCK_VISIBLE.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn set_dock_menu_open(open: bool) {
+    DOCK_MENU_OPEN.store(open, Ordering::SeqCst);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -134,7 +151,6 @@ fn set_target(slot: &Mutex<Option<OverlayTarget>>, target: OverlayTarget) {
     move_window(&target);
 }
 
-/// Pins the top bar overlay to an exact physical-pixel rectangle.
 pub fn place_topbar(hwnd: isize, x: i32, y: i32, width: i32, height: i32) {
     set_target(
         &TOPBAR_TARGET,
@@ -148,7 +164,32 @@ pub fn place_topbar(hwnd: isize, x: i32, y: i32, width: i32, height: i32) {
     );
 }
 
-/// Pins the dock overlay to an exact physical-pixel rectangle.
+pub fn add_secondary_topbar(hwnd: isize, x: i32, y: i32, width: i32, height: i32) {
+    let target = OverlayTarget {
+        hwnd,
+        x,
+        y,
+        width,
+        height,
+    };
+    if let Ok(mut guard) = EXTRA_TOPBARS.lock() {
+        guard.push(target);
+    }
+    move_window(&target);
+}
+
+/// Temporarily expands/collapses the primary top bar window height so dropdowns & popovers render cleanly.
+pub fn set_topbar_height(height_phys: i32) {
+    if let Ok(mut guard) = TOPBAR_TARGET.lock() {
+        if let Some(target) = guard.as_mut() {
+            target.height = height_phys.max(1);
+            let copy = *target;
+            drop(guard);
+            move_window(©);
+        }
+    }
+}
+
 pub fn place_dock(hwnd: isize, x: i32, y: i32, width: i32, height: i32) {
     set_target(
         &DOCK_TARGET,
@@ -162,18 +203,10 @@ pub fn place_dock(hwnd: isize, x: i32, y: i32, width: i32, height: i32) {
     );
 }
 
-fn enforce_target(slot: &Mutex<Option<OverlayTarget>>) {
-    let target = match slot.lock() {
-        Ok(guard) => *guard,
-        Err(_) => return,
-    };
-    let Some(target) = target else {
-        return;
-    };
+fn enforce_one(target: &OverlayTarget) {
     if target.hwnd == 0 {
         return;
     }
-
     let mut rect = RECT {
         left: 0,
         top: 0,
@@ -187,13 +220,92 @@ fn enforce_target(slot: &Mutex<Option<OverlayTarget>>) {
         && rect.right == target.x + target.width
         && rect.bottom == target.y + target.height;
     if !matches {
-        move_window(&target);
+        move_window(target);
     }
 }
 
 fn enforce_targets() {
-    enforce_target(&TOPBAR_TARGET);
-    enforce_target(&DOCK_TARGET);
+    if !FULLSCREEN_ACTIVE.load(Ordering::Relaxed) {
+        if let Ok(guard) = TOPBAR_TARGET.lock() {
+            if let Some(target) = *guard {
+                enforce_one(&target);
+            }
+        }
+    }
+    if let Ok(guard) = DOCK_TARGET.lock() {
+        if let Some(target) = *guard {
+            enforce_one(&target);
+        }
+    }
+    if let Ok(guard) = EXTRA_TOPBARS.lock() {
+        for target in guard.iter() {
+            enforce_one(target);
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Fullscreen detection (Game & Video Mode)                                   */
+/* -------------------------------------------------------------------------- */
+
+pub fn is_foreground_fullscreen(mon_x: i32, mon_y: i32, mon_w: i32, mon_h: i32) -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+
+        let mut class_buf = [0u16; 32];
+        let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if len > 0 {
+            let slice = &class_buf[..len as usize];
+            if utf16_eq_ascii(slice, "Progman")
+                || utf16_eq_ascii(slice, "WorkerW")
+                || utf16_eq_ascii(slice, "Shell_TrayWnd")
+            {
+                return false;
+            }
+        }
+
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return false;
+        }
+
+        rect.left <= mon_x
+            && rect.top <= mon_y
+            && rect.right >= mon_x + mon_w
+            && rect.bottom >= mon_y + mon_h
+    }
+}
+
+pub fn set_fullscreen_active(active: bool) {
+    let prev = FULLSCREEN_ACTIVE.swap(active, Ordering::SeqCst);
+    if prev == active {
+        return;
+    }
+    if let Ok(guard) = TOPBAR_TARGET.lock() {
+        if let Some(target) = *guard {
+            if target.hwnd != 0 {
+                unsafe {
+                    ShowWindow(
+                        target.hwnd as HWND,
+                        if active { SW_HIDE } else { SW_SHOWNOACTIVATE },
+                    );
+                }
+            }
+        }
+    }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -248,15 +360,12 @@ pub fn hide_native_taskbar() {
     hide_visible_tray_windows();
 }
 
-/// Re-shows the taskbar only if this process was the one that hid it.
 pub fn restore_native_taskbar() {
     if TASKBAR_HIDDEN.swap(false, Ordering::SeqCst) {
         show_tray_windows();
     }
 }
 
-/// Keeps the overlays pinned to their edges and nudges the native taskbar out
-/// of sight again if Explorer (or the Win key) brings it back while we run.
 pub fn start_shell_watcher() {
     if WATCHER_RUNNING.swap(true, Ordering::SeqCst) {
         return;
@@ -274,8 +383,6 @@ pub fn start_shell_watcher() {
     });
 }
 
-/// Spawns a tiny copy of this executable that waits for our process to exit
-/// (even when it is killed abruptly) and then brings the native taskbar back.
 pub fn spawn_taskbar_watchdog() {
     if WATCHDOG_SPAWNED.swap(true, Ordering::SeqCst) {
         return;
@@ -293,8 +400,6 @@ pub fn spawn_taskbar_watchdog() {
         .spawn();
 }
 
-/// Entry point used by `main()`: when launched as the watchdog, block until
-/// the parent exits, restore the taskbar and return `true`.
 pub fn handle_watchdog_mode() -> bool {
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() != Some(WATCHDOG_FLAG) {
@@ -413,7 +518,6 @@ pub fn start_dock_clickthrough(
     pill_right: i32,
     pill_bottom: i32,
     screen_bottom: i32,
-    autohide: bool,
 ) {
     if CLICKTHROUGH_RUNNING.swap(true, Ordering::SeqCst) {
         return;
@@ -423,7 +527,7 @@ pub fn start_dock_clickthrough(
     PILL_RIGHT.store(pill_right, Ordering::SeqCst);
     PILL_BOTTOM.store(pill_bottom, Ordering::SeqCst);
 
-    let initial_visible = !autohide;
+    let initial_visible = !is_autohide_dock();
     DOCK_VISIBLE.store(initial_visible, Ordering::SeqCst);
     let _ = dock.emit("pavilion://dock-visibility", initial_visible);
     let _ = dock.set_ignore_cursor_events(true);
@@ -434,6 +538,10 @@ pub fn start_dock_clickthrough(
         let mut leave_since: Option<Instant> = None;
 
         while CLICKTHROUGH_RUNNING.load(Ordering::Relaxed) {
+            let fullscreen = FULLSCREEN_ACTIVE.load(Ordering::Relaxed);
+            let autohide = DOCK_AUTOHIDE.load(Ordering::Relaxed);
+            let menu_open = DOCK_MENU_OPEN.load(Ordering::Relaxed);
+
             let mut cursor = POINT { x: 0, y: 0 };
             let ok = unsafe { GetCursorPos(&mut cursor) } != 0;
 
@@ -445,7 +553,28 @@ pub fn start_dock_clickthrough(
             let inside_pill =
                 ok && cursor.x >= left && cursor.x < right && cursor.y >= top && cursor.y < bottom;
 
-            if autohide {
+            if fullscreen {
+                if visible {
+                    visible = false;
+                    leave_since = None;
+                    DOCK_VISIBLE.store(false, Ordering::Relaxed);
+                    let _ = dock.emit("pavilion://dock-visibility", false);
+                }
+            } else if !autohide {
+                if !visible {
+                    visible = true;
+                    leave_since = None;
+                    DOCK_VISIBLE.store(true, Ordering::Relaxed);
+                    let _ = dock.emit("pavilion://dock-visibility", true);
+                }
+            } else if menu_open {
+                leave_since = None;
+                if !visible {
+                    visible = true;
+                    DOCK_VISIBLE.store(true, Ordering::Relaxed);
+                    let _ = dock.emit("pavilion://dock-visibility", true);
+                }
+            } else {
                 let at_bottom_edge = ok && cursor.y >= screen_bottom - DOCK_TRIGGER_EDGE_PX;
                 let near_pill = ok
                     && cursor.x >= left - 18
@@ -473,7 +602,7 @@ pub fn start_dock_clickthrough(
                 }
             }
 
-            let should_interact = visible && inside_pill;
+            let should_interact = !fullscreen && visible && (inside_pill || menu_open);
             if should_interact != interactive {
                 interactive = should_interact;
                 let _ = dock.set_ignore_cursor_events(!should_interact);
@@ -484,14 +613,12 @@ pub fn start_dock_clickthrough(
     });
 }
 
-/// Perbarui batas horizontal pill dock (physical px) saat jumlah ikon berubah.
 #[inline]
 pub fn update_dock_pill_bounds(pill_left: i32, pill_right: i32) {
     PILL_LEFT.store(pill_left, Ordering::Relaxed);
     PILL_RIGHT.store(pill_right, Ordering::Relaxed);
 }
 
-/// Called when the app exits normally: give the work area and taskbar back.
 pub fn shutdown() {
     CLICKTHROUGH_RUNNING.store(false, Ordering::SeqCst);
     WATCHER_RUNNING.store(false, Ordering::SeqCst);
@@ -500,7 +627,7 @@ pub fn shutdown() {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Dock actions                                                               */
+/* Dock & System actions                                                      */
 /* -------------------------------------------------------------------------- */
 
 fn shell_open(target: &str, args: Option<&str>) -> bool {
@@ -533,7 +660,20 @@ fn toggle_desktop() {
     }
 }
 
-/// Launches the real Windows app / URI behind a dock item id.
+pub fn close_window(hwnd: isize) -> Result<(), String> {
+    if hwnd == 0 {
+        return Err("Invalid window handle".to_string());
+    }
+    let handle = hwnd as HWND;
+    unsafe {
+        if IsWindow(handle) == 0 {
+            return Err("Window no longer exists".to_string());
+        }
+        PostMessageW(handle, WM_CLOSE, 0, 0);
+    }
+    Ok(())
+}
+
 pub fn launch_dock_app(id: &str) -> Result<(), String> {
     let ok = match id {
         "browser" => shell_open("https://www.google.com/", None),
@@ -562,6 +702,8 @@ pub fn launch_dock_app(id: &str) -> Result<(), String> {
                     "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
                 )
         }
+        "wifi-settings" => shell_open("ms-settings:network-wifi", None),
+        "taskmgr" => shell_open("taskmgr.exe", None),
         "chat" => {
             shell_open("whatsapp:", None)
                 || open_appsfolder("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App")
@@ -585,7 +727,6 @@ pub fn launch_dock_app(id: &str) -> Result<(), String> {
     }
 }
 
-/// True when at least one File Explorer folder window is visible.
 pub fn has_open_explorer_window() -> bool {
     unsafe extern "system" fn inspect(hwnd: HWND, lparam: LPARAM) -> i32 {
         if IsWindowVisible(hwnd) == 0 {
@@ -607,11 +748,6 @@ pub fn has_open_explorer_window() -> bool {
     found
 }
 
-/* -------------------------------------------------------------------------- */
-/* Power                                                                      */
-/* -------------------------------------------------------------------------- */
-
-/// Native confirmation dialog shown by the top bar power button.
 pub fn confirm_quit() -> bool {
     let text = wide("Keluar dari Pavilion Space?\nTaskbar Windows akan ditampilkan kembali.");
     let caption = wide("Pavilion Space");
