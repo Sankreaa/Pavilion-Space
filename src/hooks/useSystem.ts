@@ -32,6 +32,38 @@ interface RawSystemStatus {
   wifi_signal: number | null;
 }
 
+export interface MediaInfo {
+  title: string;
+  artist: string;
+  playing: boolean;
+}
+
+export type MediaAction = "play_pause" | "next" | "prev";
+
+export interface ProcessMemInfo {
+  name: string;
+  memoryBytes: number;
+}
+
+export interface SystemMonitorStats {
+  cpuPercent: number;
+  memUsedBytes: number;
+  memTotalBytes: number;
+  topProcesses: ProcessMemInfo[];
+}
+
+interface RawProcessMemInfo {
+  name: string;
+  memory_bytes: number;
+}
+
+interface RawSystemMonitorStats {
+  cpu_percent: number;
+  mem_used_bytes: number;
+  mem_total_bytes: number;
+  top_processes: RawProcessMemInfo[];
+}
+
 export interface TaskbarItem {
   id: string;
   label: string;
@@ -71,6 +103,23 @@ const PREVIEW_STATUS: SystemStatus = {
   wifiSignal: 92,
 };
 
+const PREVIEW_MEDIA: MediaInfo = {
+  title: "Midnight City",
+  artist: "M83",
+  playing: true,
+};
+
+const PREVIEW_MONITOR: SystemMonitorStats = {
+  cpuPercent: 18.4,
+  memUsedBytes: 9.2 * 1024 ** 3,
+  memTotalBytes: 16 * 1024 ** 3,
+  topProcesses: [
+    { name: "chrome", memoryBytes: 2.1 * 1024 ** 3 },
+    { name: "AfterFX", memoryBytes: 1.8 * 1024 ** 3 },
+    { name: "Discord", memoryBytes: 640 * 1024 ** 2 },
+  ],
+};
+
 const PREVIEW_TITLE = "Nautilus";
 const PREVIEW_RUNNING: ReadonlySet<string> = new Set(["chat"]);
 const EMPTY_RUNNING: ReadonlySet<string> = new Set();
@@ -91,6 +140,18 @@ function mapSystemStatus(raw: RawSystemStatus): SystemStatus {
     batteryCharging: raw.battery_charging,
     wifiSsid: raw.wifi_ssid,
     wifiSignal: raw.wifi_signal,
+  };
+}
+
+function mapSystemMonitor(raw: RawSystemMonitorStats): SystemMonitorStats {
+  return {
+    cpuPercent: raw.cpu_percent,
+    memUsedBytes: raw.mem_used_bytes,
+    memTotalBytes: raw.mem_total_bytes,
+    topProcesses: raw.top_processes.map((p) => ({
+      name: p.name,
+      memoryBytes: p.memory_bytes,
+    })),
   };
 }
 
@@ -167,6 +228,70 @@ export function useSystemStatus(): SystemStatus {
   }, []);
 
   return status;
+}
+
+export function useMediaInfo(): MediaInfo | null {
+  const [media, setMedia] = useState<MediaInfo | null>(() => (isTauri() ? null : PREVIEW_MEDIA));
+
+  useEffect(() => {
+    if (!isTauri()) return;
+
+    let cancelled = false;
+    let unlisten: UnlistenFn | null = null;
+
+    void invoke<MediaInfo | null>("get_media_info")
+      .then((next) => {
+        if (!cancelled) setMedia(next);
+      })
+      .catch(() => {});
+
+    void listen<MediaInfo | null>("pavilion://media", (event) => {
+      if (!cancelled) setMedia(event.payload);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  return media;
+}
+
+export function sendMediaControl(action: MediaAction): void {
+  if (!isTauri()) return;
+  void invoke("media_control", { action }).catch(() => {});
+}
+
+export function useSystemMonitor(active: boolean): SystemMonitorStats | null {
+  const [monitor, setMonitor] = useState<SystemMonitorStats | null>(() =>
+    isTauri() ? null : PREVIEW_MONITOR,
+  );
+
+  useEffect(() => {
+    if (!active || !isTauri()) return;
+
+    let cancelled = false;
+    const poll = () => {
+      void invoke<RawSystemMonitorStats>("get_system_monitor")
+        .then((raw) => {
+          if (!cancelled) setMonitor(mapSystemMonitor(raw));
+        })
+        .catch(() => {});
+    };
+
+    poll();
+    const timer = window.setInterval(poll, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [active]);
+
+  return monitor;
 }
 
 export function toggleMute(): void {
