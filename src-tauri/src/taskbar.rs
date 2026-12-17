@@ -6,6 +6,8 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -18,7 +20,7 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, RGBQUAD,
@@ -31,13 +33,17 @@ use windows_sys::Win32::UI::Shell::{
     SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, EnumChildWindows, EnumWindows, GetIconInfo, GetWindow, GetWindowLongW,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GW_OWNER, ICONINFO, SW_RESTORE,
-    SW_SHOWNORMAL, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    DestroyIcon, EnumChildWindows, EnumWindows, GetForegroundWindow, GetIconInfo, GetWindow,
+    GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetForegroundWindow,
+    SetWindowPlacement, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER, ICONINFO, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+    SW_SHOWNORMAL, WINDOWPLACEMENT, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 const APPS_FOLDER_PREFIX: &str = "shell:AppsFolder\\";
+const ANIM_FRAMES: u32 = 16;
+const ANIM_FRAME_SLEEP: Duration = Duration::from_millis(11);
 
 #[derive(Serialize, Clone)]
 pub struct TaskbarItem {
@@ -46,6 +52,7 @@ pub struct TaskbarItem {
     pub target: String,
     pub icon_data_url: Option<String>,
     pub running: bool,
+    pub minimized: bool,
     pub pinned: bool,
     pub hwnd: Option<isize>,
 }
@@ -56,9 +63,17 @@ struct RunningWindow {
     exe_path: String,
     norm_exe: String,
     norm_title: String,
+    minimized: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SavedWindowState {
+    rect: RECT,
+    was_maximized: bool,
 }
 
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+static SAVED_WINDOWS: OnceLock<Mutex<HashMap<isize, SavedWindowState>>> = OnceLock::new();
 
 #[inline]
 fn wide(text: &str) -> Vec<u16> {
@@ -78,6 +93,11 @@ fn normalize_key(text: &str) -> String {
     out
 }
 
+#[inline]
+fn lerp(a: f64, b: f64, t: f64) -> i32 {
+    (a + (b - a) * t).round() as i32
+}
+
 /// Lightweight fingerprint to skip redundant IPC serialization when nothing changed.
 pub fn compute_fingerprint(items: &[TaskbarItem]) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -86,6 +106,7 @@ pub fn compute_fingerprint(items: &[TaskbarItem]) -> u64 {
         item.id.hash(&mut hasher);
         item.label.hash(&mut hasher);
         item.running.hash(&mut hasher);
+        item.minimized.hash(&mut hasher);
         item.pinned.hash(&mut hasher);
         item.hwnd.hash(&mut hasher);
     }
@@ -234,14 +255,13 @@ fn extract_icon_data_url(path: &str) -> Option<String> {
         }
     }
 
-    let extracted = extract_icon_via_shell_factory(path)
-        .or_else(|| {
-            if path.starts_with(APPS_FOLDER_PREFIX) {
-                None
-            } else {
-                extract_icon_via_shgetfileinfo(path)
-            }
-        });
+    let extracted = extract_icon_via_shell_factory(path).or_else(|| {
+        if path.starts_with(APPS_FOLDER_PREFIX) {
+            None
+        } else {
+            extract_icon_via_shgetfileinfo(path)
+        }
+    });
 
     if let Ok(mut guard) = cache.lock() {
         guard.insert(path.to_string(), extracted.clone());
@@ -308,7 +328,6 @@ fn process_aumid(pid: u32) -> Option<String> {
         if status != ERROR_SUCCESS || len <= 1 {
             return None;
         }
-        // `len` includes the trailing NUL terminator.
         Some(String::from_utf16_lossy(&buf[..(len as usize - 1)]))
     }
 }
@@ -413,6 +432,7 @@ fn running_windows() -> Vec<RunningWindow> {
         };
 
         let norm_title = normalize_key(&title);
+        let minimized = IsIconic(hwnd) != 0;
         let list = &mut *(lparam as *mut Vec<RunningWindow>);
         list.push(RunningWindow {
             hwnd: hwnd as isize,
@@ -420,6 +440,7 @@ fn running_windows() -> Vec<RunningWindow> {
             exe_path,
             norm_exe,
             norm_title,
+            minimized,
         });
         1
     }
@@ -453,12 +474,12 @@ pub fn list_taskbar_items() -> Vec<TaskbarItem> {
                     && (w.norm_title.contains(&norm_label) || norm_label.contains(&w.norm_title)))
         });
 
-        let (running, hwnd) = match matched {
+        let (running, minimized, hwnd) = match matched {
             Some(win) => {
                 matched_exes.insert(win.exe_path.to_ascii_lowercase());
-                (true, Some(win.hwnd))
+                (true, win.minimized, Some(win.hwnd))
             }
-            None => (false, None),
+            None => (false, false, None),
         };
 
         items.push(TaskbarItem {
@@ -467,6 +488,7 @@ pub fn list_taskbar_items() -> Vec<TaskbarItem> {
             target: target.clone(),
             icon_data_url: extract_icon_data_url(&target),
             running,
+            minimized,
             pinned: true,
             hwnd,
         });
@@ -485,6 +507,7 @@ pub fn list_taskbar_items() -> Vec<TaskbarItem> {
             target: win.exe_path.clone(),
             icon_data_url: extract_icon_data_url(&win.exe_path),
             running: true,
+            minimized: win.minimized,
             pinned: false,
             hwnd: Some(win.hwnd),
         });
@@ -493,17 +516,195 @@ pub fn list_taskbar_items() -> Vec<TaskbarItem> {
     items
 }
 
-/// Fokuskan jendela jika aplikasi sedang berjalan, atau buka shortcut/exe/UWP-nya.
-pub fn activate_item(target: &str, hwnd: Option<isize>) -> Result<(), String> {
+/// Smoothly shrinks & slides a window into its dock icon, then minimizes it while preserving its real bounds.
+fn animate_minimize(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
+    thread::spawn(move || unsafe {
+        let handle = raw_hwnd as HWND;
+        if IsWindow(handle) == 0 {
+            return;
+        }
+
+        let mut wp: WINDOWPLACEMENT = zeroed();
+        wp.length = size_of::<WINDOWPLACEMENT>() as u32;
+        let has_wp = GetWindowPlacement(handle, &mut wp) != 0;
+
+        let mut start_rect: RECT = zeroed();
+        if GetWindowRect(handle, &mut start_rect) == 0 {
+            ShowWindow(handle, SW_MINIMIZE);
+            return;
+        }
+
+        let was_maximized = IsZoomed(handle) != 0;
+        let store = SAVED_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = store.lock() {
+            guard.insert(
+                raw_hwnd,
+                SavedWindowState {
+                    rect: if was_maximized {
+                        start_rect
+                    } else if has_wp {
+                        wp.rcNormalPosition
+                    } else {
+                        start_rect
+                    },
+                    was_maximized,
+                },
+            );
+        }
+
+        let start_x = start_rect.left as f64;
+        let start_y = start_rect.top as f64;
+        let start_w = (start_rect.right - start_rect.left).max(1) as f64;
+        let start_h = (start_rect.bottom - start_rect.top).max(1) as f64;
+
+        if was_maximized {
+            ShowWindow(handle, SW_SHOWNORMAL);
+            SetWindowPos(
+                handle,
+                std::ptr::null_mut(),
+                start_rect.left,
+                start_rect.top,
+                start_w as i32,
+                start_h as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
+        let end_w = 120.0;
+        let end_h = 80.0;
+        let end_x = icon_x as f64 - end_w / 2.0;
+        let end_y = icon_y as f64 - end_h;
+
+        for step in 1..=ANIM_FRAMES {
+            let t = step as f64 / ANIM_FRAMES as f64;
+            let eased = t * t * t; // ease-in cubic: accelerates cleanly into dock
+            let x = lerp(start_x, end_x, eased);
+            let y = lerp(start_y, end_y, eased);
+            let w = lerp(start_w, end_w, eased).max(64);
+            let h = lerp(start_h, end_h, eased).max(48);
+            SetWindowPos(
+                handle,
+                std::ptr::null_mut(),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            thread::sleep(ANIM_FRAME_SLEEP);
+        }
+
+        ShowWindow(handle, SW_MINIMIZE);
+
+        // Restore saved normal position so Windows/Alt+Tab never remembers the tiny shrunk size.
+        if has_wp {
+            wp.showCmd = SW_SHOWMINNOACTIVE as u32;
+            SetWindowPlacement(handle, &wp);
+        }
+    });
+}
+
+/// Smoothly expands & lifts a minimized window out of its dock icon back to its original position.
+fn animate_restore(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
+    thread::spawn(move || unsafe {
+        let handle = raw_hwnd as HWND;
+        if IsWindow(handle) == 0 {
+            return;
+        }
+
+        let saved = SAVED_WINDOWS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(&raw_hwnd));
+
+        let mut wp: WINDOWPLACEMENT = zeroed();
+        wp.length = size_of::<WINDOWPLACEMENT>() as u32;
+        let has_wp = GetWindowPlacement(handle, &mut wp) != 0;
+
+        let (target_rect, should_maximize) = match saved {
+            Some(state) => (state.rect, state.was_maximized),
+            None if has_wp => (wp.rcNormalPosition, (wp.flags & 0x0002) != 0),
+            None => {
+                ShowWindow(handle, SW_RESTORE);
+                SetForegroundWindow(handle);
+                return;
+            }
+        };
+
+        let end_x = target_rect.left as f64;
+        let end_y = target_rect.top as f64;
+        let end_w = (target_rect.right - target_rect.left).max(200) as f64;
+        let end_h = (target_rect.bottom - target_rect.top).max(140) as f64;
+
+        let start_w = 120.0;
+        let start_h = 80.0;
+        let start_x = icon_x as f64 - start_w / 2.0;
+        let start_y = icon_y as f64 - start_h;
+
+        ShowWindow(handle, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            handle,
+            std::ptr::null_mut(),
+            start_x as i32,
+            start_y as i32,
+            start_w as i32,
+            start_h as i32,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+
+        for step in 1..=ANIM_FRAMES {
+            let t = step as f64 / ANIM_FRAMES as f64;
+            let eased = 1.0 - (1.0 - t).powi(3); // ease-out cubic: brisk pop-out & gentle settle
+            let x = lerp(start_x, end_x, eased);
+            let y = lerp(start_y, end_y, eased);
+            let w = lerp(start_w, end_w, eased).max(64);
+            let h = lerp(start_h, end_h, eased).max(48);
+            SetWindowPos(
+                handle,
+                std::ptr::null_mut(),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            thread::sleep(ANIM_FRAME_SLEEP);
+        }
+
+        if should_maximize {
+            ShowWindow(handle, SW_MAXIMIZE);
+        }
+        SetForegroundWindow(handle);
+    });
+}
+
+/// Toggle minimize/restore dengan animasi ke posisi ikon dock, fokus jendela, atau launch aplikasi.
+pub fn activate_item(
+    target: &str,
+    hwnd: Option<isize>,
+    icon_x: Option<i32>,
+    icon_y: Option<i32>,
+) -> Result<&'static str, String> {
     if let Some(raw_hwnd) = hwnd {
         let handle = raw_hwnd as HWND;
         unsafe {
             if IsWindow(handle) != 0 {
+                let ix = icon_x.unwrap_or(960);
+                let iy = icon_y.unwrap_or(1040);
+
                 if IsIconic(handle) != 0 {
-                    ShowWindow(handle, SW_RESTORE);
+                    animate_restore(raw_hwnd, ix, iy);
+                    return Ok("restored");
                 }
+
+                if GetForegroundWindow() == handle {
+                    animate_minimize(raw_hwnd, ix, iy);
+                    return Ok("minimized");
+                }
+
                 SetForegroundWindow(handle);
-                return Ok(());
+                return Ok("focused");
             }
         }
     }
@@ -537,7 +738,7 @@ pub fn activate_item(target: &str, hwnd: Option<isize>) -> Result<(), String> {
     };
 
     if result as isize > 32 {
-        Ok(())
+        Ok("launched")
     } else {
         Err(format!("Could not launch '{target}'"))
     }
