@@ -1,4 +1,4 @@
-import { useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import {
   BrowserIcon,
   CalendarIcon,
@@ -15,10 +15,13 @@ import {
 } from "./DockIcons";
 import {
   activateTaskbarItem,
+  closeWindow,
   launchDockApp,
+  setDockMenuOpen,
   useDockVisible,
   useRunningDockApps,
   useTaskbarItems,
+  type TaskbarItem,
 } from "../hooks/useSystem";
 
 interface StaticDockApp {
@@ -32,6 +35,12 @@ type ItemAnimKind = "bounce" | "minimize" | "restore";
 interface ActiveAnim {
   id: string;
   kind: ItemAnimKind;
+}
+
+interface ContextMenuState {
+  item: TaskbarItem;
+  iconX: number;
+  iconY: number;
 }
 
 const PREVIEW_DOCK_APPS: StaticDockApp[] = [
@@ -58,10 +67,31 @@ function animClassFor(anim: ActiveAnim | null, id: string): string {
 
 export function Dock() {
   const [anim, setAnim] = useState<ActiveAnim | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const timer = useRef<number | null>(null);
   const visible = useDockVisible();
   const taskbarItems = useTaskbarItems();
   const runningStatic = useRunningDockApps();
+
+  useEffect(() => {
+    setDockMenuOpen(ctxMenu !== null);
+  }, [ctxMenu]);
+
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("blur", close);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("blur", close);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [ctxMenu]);
 
   const triggerAnim = (id: string, kind: ItemAnimKind) => {
     if (timer.current !== null) window.clearTimeout(timer.current);
@@ -69,106 +99,170 @@ export function Dock() {
     timer.current = window.setTimeout(() => setAnim(null), 380);
   };
 
+  const getIconScreenCenter = (el: HTMLElement) => {
+    const rect = el.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    return {
+      iconX: Math.round((window.screenX + rect.left + rect.width / 2) * dpr),
+      iconY: Math.round((window.screenY + rect.top + rect.height / 2) * dpr),
+    };
+  };
+
   const handleTaskbarClick = async (
     event: MouseEvent<HTMLButtonElement>,
-    id: string,
-    target: string,
-    hwnd: number | null,
+    item: TaskbarItem,
   ) => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
-    const iconX = Math.round((window.screenX + rect.left + rect.width / 2) * dpr);
-    const iconY = Math.round((window.screenY + rect.top + rect.height / 2) * dpr);
+    setCtxMenu(null);
+    const { iconX, iconY } = getIconScreenCenter(event.currentTarget);
+    const action = await activateTaskbarItem(item.target, item.hwnd, iconX, iconY);
+    if (action === "minimized") triggerAnim(item.id, "minimize");
+    else if (action === "restored") triggerAnim(item.id, "restore");
+    else triggerAnim(item.id, "bounce");
+  };
 
-    const action = await activateTaskbarItem(target, hwnd, iconX, iconY);
-    if (action === "minimized") {
-      triggerAnim(id, "minimize");
-    } else if (action === "restored") {
-      triggerAnim(id, "restore");
-    } else {
-      triggerAnim(id, "bounce");
-    }
+  const handleContextMenu = (
+    event: MouseEvent<HTMLButtonElement>,
+    item: TaskbarItem,
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const { iconX, iconY } = getIconScreenCenter(event.currentTarget);
+    setCtxMenu({ item, iconX, iconY });
   };
 
   const dockClass = `dock${visible ? "" : " is-hidden"}`;
 
   if (taskbarItems && taskbarItems.length > 0) {
     return (
-      <nav className={dockClass} aria-label="Dock" aria-hidden={!visible}>
-        {taskbarItems.map((item) => (
+      <div className="dock-container">
+        {ctxMenu && (
+          <div
+            className="dock-context"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <span className="dock-context__title">{ctxMenu.item.label}</span>
+            {ctxMenu.item.running && ctxMenu.item.hwnd !== null && (
+              <>
+                <button
+                  type="button"
+                  className="dock-context__btn"
+                  onClick={() => {
+                    const { item, iconX, iconY } = ctxMenu;
+                    setCtxMenu(null);
+                    void activateTaskbarItem(item.target, item.hwnd, iconX, iconY);
+                  }}
+                >
+                  {ctxMenu.item.minimized ? "Restore" : "Minimize"}
+                </button>
+                <button
+                  type="button"
+                  className="dock-context__btn is-danger"
+                  onClick={() => {
+                    const hwnd = ctxMenu.item.hwnd;
+                    setCtxMenu(null);
+                    if (hwnd !== null) closeWindow(hwnd);
+                  }}
+                >
+                  Close
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className="dock-context__btn"
+              onClick={() => {
+                const target = ctxMenu.item.target;
+                setCtxMenu(null);
+                void activateTaskbarItem(target, null);
+              }}
+            >
+              Open New
+            </button>
+          </div>
+        )}
+
+        <nav className={dockClass} aria-label="Dock" aria-hidden={!visible}>
+          {taskbarItems.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={`dock__item${animClassFor(anim, item.id)}`}
+              aria-label={item.label}
+              title=""
+              onClick={(e) => {
+                void handleTaskbarClick(e, item);
+              }}
+              onContextMenu={(e) => handleContextMenu(e, item)}
+            >
+              <span
+                className="dock__icon"
+                style={{ display: "grid", placeItems: "center" }}
+              >
+                {item.iconDataUrl ? (
+                  <img
+                    src={item.iconDataUrl}
+                    alt=""
+                    draggable={false}
+                    style={{
+                      width: 34,
+                      height: 34,
+                      objectFit: "contain",
+                      borderRadius: 8,
+                      display: "block",
+                    }}
+                  />
+                ) : (
+                  <PavilionIcon />
+                )}
+              </span>
+              {!ctxMenu && (
+                <span className="dock__tooltip" role="tooltip">
+                  {item.minimized ? `${item.label} (Minimized)` : item.label}
+                </span>
+              )}
+              {item.running && (
+                <span
+                  className={`dock__running${item.minimized ? " is-minimized" : ""}`}
+                  aria-hidden="true"
+                />
+              )}
+            </button>
+          ))}
+
+          <span
+            aria-hidden="true"
+            style={{
+              width: 1,
+              height: 26,
+              margin: "0 3px",
+              background: "rgba(255, 255, 255, 0.16)",
+              borderRadius: 1,
+              flexShrink: 0,
+            }}
+          />
+
           <button
-            key={item.id}
             type="button"
-            className={`dock__item${animClassFor(anim, item.id)}`}
-            aria-label={item.label}
+            className={`dock__item${animClassFor(anim, "trash")}`}
+            aria-label="Recycle Bin"
             title=""
-            onClick={(e) => {
-              void handleTaskbarClick(e, item.id, item.target, item.hwnd);
+            onClick={() => {
+              setCtxMenu(null);
+              triggerAnim("trash", "bounce");
+              launchDockApp("trash");
             }}
           >
-            <span
-              className="dock__icon"
-              style={{ display: "grid", placeItems: "center" }}
-            >
-              {item.iconDataUrl ? (
-                <img
-                  src={item.iconDataUrl}
-                  alt=""
-                  draggable={false}
-                  style={{
-                    width: 34,
-                    height: 34,
-                    objectFit: "contain",
-                    borderRadius: 8,
-                    display: "block",
-                  }}
-                />
-              ) : (
-                <PavilionIcon />
-              )}
+            <span className="dock__icon">
+              <TrashIcon />
             </span>
-            <span className="dock__tooltip" role="tooltip">
-              {item.minimized ? `${item.label} (Minimized)` : item.label}
-            </span>
-            {item.running && (
-              <span
-                className={`dock__running${item.minimized ? " is-minimized" : ""}`}
-                aria-hidden="true"
-              />
+            {!ctxMenu && (
+              <span className="dock__tooltip" role="tooltip">
+                Recycle Bin
+              </span>
             )}
           </button>
-        ))}
-
-        <span
-          aria-hidden="true"
-          style={{
-            width: 1,
-            height: 26,
-            margin: "0 3px",
-            background: "rgba(255, 255, 255, 0.16)",
-            borderRadius: 1,
-            flexShrink: 0,
-          }}
-        />
-
-        <button
-          type="button"
-          className={`dock__item${animClassFor(anim, "trash")}`}
-          aria-label="Recycle Bin"
-          title=""
-          onClick={() => {
-            triggerAnim("trash", "bounce");
-            launchDockApp("trash");
-          }}
-        >
-          <span className="dock__icon">
-            <TrashIcon />
-          </span>
-          <span className="dock__tooltip" role="tooltip">
-            Recycle Bin
-          </span>
-        </button>
-      </nav>
+        </nav>
+      </div>
     );
   }
 
