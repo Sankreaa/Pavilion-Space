@@ -1,14 +1,14 @@
 mod shell;
 mod taskbar;
 
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use sysinfo::{Networks, ProcessesToUpdate, System};
-use tauri::{WebviewUrl, WebviewWindowBuilder};
+use sysinfo::Networks;
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, SystemParametersInfoW,
@@ -25,9 +25,13 @@ const DOCK_PADDING_X: f64 = 8.0;
 const DOCK_BORDER: f64 = 1.0;
 const DOCK_RESERVED_HEIGHT: f64 = DOCK_PILL_HEIGHT + DOCK_BOTTOM_MARGIN;
 
+const MONITOR_TICK: Duration = Duration::from_millis(250);
+
 static MONITOR_PHYS_W: AtomicI32 = AtomicI32::new(1920);
 static MONITOR_SCALE_MILLI: AtomicI32 = AtomicI32::new(1000);
+static MONITOR_RUNNING: AtomicBool = AtomicBool::new(false);
 
+#[inline]
 fn pill_width_logical(item_count: usize) -> f64 {
     let count = item_count.max(1) as f64;
     DOCK_BORDER * 2.0 + DOCK_PADDING_X * 2.0 + DOCK_ICON_SIZE * count + DOCK_GAP * (count - 1.0)
@@ -49,7 +53,7 @@ struct NetworkState {
     last_tx: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone, Copy, PartialEq)]
 struct NetworkStats {
     down_bps: f64,
     up_bps: f64,
@@ -85,14 +89,13 @@ fn init_network_state() -> NetworkState {
     }
 }
 
-#[tauri::command]
-fn network_stats(state: tauri::State<'_, Mutex<NetworkState>>) -> NetworkStats {
-    let mut state = match state.lock() {
+fn sample_network_stats(state: &Mutex<NetworkState>) -> NetworkStats {
+    let mut guard = match state.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
 
-    let Some(networks) = state.networks.as_mut() else {
+    let Some(networks) = guard.networks.as_mut() else {
         return NetworkStats {
             down_bps: 0.0,
             up_bps: 0.0,
@@ -105,16 +108,16 @@ fn network_stats(state: tauri::State<'_, Mutex<NetworkState>>) -> NetworkStats {
 
     let now = Instant::now();
     let elapsed = now
-        .duration_since(state.last_tick)
+        .duration_since(guard.last_tick)
         .as_secs_f64()
         .clamp(0.05, 60.0);
 
-    let rx_diff = rx_total.saturating_sub(state.last_rx);
-    let tx_diff = tx_total.saturating_sub(state.last_tx);
+    let rx_diff = rx_total.saturating_sub(guard.last_rx);
+    let tx_diff = tx_total.saturating_sub(guard.last_tx);
 
-    state.last_tick = now;
-    state.last_rx = rx_total;
-    state.last_tx = tx_total;
+    guard.last_tick = now;
+    guard.last_rx = rx_total;
+    guard.last_tx = tx_total;
 
     NetworkStats {
         down_bps: rx_diff as f64 / elapsed,
@@ -123,8 +126,7 @@ fn network_stats(state: tauri::State<'_, Mutex<NetworkState>>) -> NetworkStats {
     }
 }
 
-#[tauri::command]
-fn active_window() -> String {
+fn read_active_window_title() -> String {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.is_null() {
@@ -152,6 +154,56 @@ fn active_window() -> String {
     }
 }
 
+/// Unified Rust background monitor: pushes Tauri events only when state changes.
+fn start_system_monitor(app: tauri::AppHandle) {
+    if MONITOR_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    thread::spawn(move || {
+        let mut tick: u64 = 0;
+        let mut last_title = String::new();
+        let mut last_taskbar_fp: Option<u64> = None;
+
+        while MONITOR_RUNNING.load(Ordering::Relaxed) {
+            // Active window check every 250ms — emit only on change
+            let title = read_active_window_title();
+            if title != last_title {
+                let _ = app.emit("pavilion://active-window", &title);
+                last_title = title;
+            }
+
+            // Network + Taskbar check every 1000ms (4 x 250ms)
+            if tick % 4 == 0 {
+                let net_state = app.state::<Mutex<NetworkState>>();
+                let stats = sample_network_stats(&net_state);
+                let _ = app.emit("pavilion://network", stats);
+
+                let items = taskbar::list_taskbar_items();
+                let fp = taskbar::compute_fingerprint(&items);
+                if last_taskbar_fp != Some(fp) {
+                    sync_dock_pill_width(items.len());
+                    let _ = app.emit("pavilion://taskbar", &items);
+                    last_taskbar_fp = Some(fp);
+                }
+            }
+
+            tick = tick.wrapping_add(1);
+            thread::sleep(MONITOR_TICK);
+        }
+    });
+}
+
+#[tauri::command]
+fn network_stats(state: tauri::State<'_, Mutex<NetworkState>>) -> NetworkStats {
+    sample_network_stats(&state)
+}
+
+#[tauri::command]
+fn active_window() -> String {
+    read_active_window_title()
+}
+
 #[tauri::command]
 fn taskbar_items() -> Vec<taskbar::TaskbarItem> {
     let items = taskbar::list_taskbar_items();
@@ -164,62 +216,10 @@ fn activate_taskbar_item(target: String, hwnd: Option<isize>) -> Result<(), Stri
     taskbar::activate_item(&target, hwnd)
 }
 
+/// Kept lightweight for backwards compatibility; dynamic taskbar uses `taskbar_items`.
 #[tauri::command]
 fn running_apps() -> Vec<String> {
-    let Ok(mut system) = System::new() else {
-        return Vec::new();
-    };
-    system.refresh_processes(ProcessesToUpdate::All, true);
-
-    let names: HashSet<String> = system
-        .processes()
-        .values()
-        .map(|process| process.name().to_string_lossy().to_ascii_lowercase())
-        .collect();
-
-    let has_any = |candidates: &[&str]| candidates.iter().any(|name| names.contains(*name));
-    let mut apps: Vec<&str> = Vec::new();
-
-    if has_any(&[
-        "zen.exe",
-        "firefox.exe",
-        "chrome.exe",
-        "msedge.exe",
-        "brave.exe",
-        "opera.exe",
-        "vivaldi.exe",
-    ]) {
-        apps.push("browser");
-    }
-    if has_any(&["olk.exe", "outlook.exe", "hxcalendarappimm.exe"]) {
-        apps.push("calendar");
-    }
-    if shell::has_open_explorer_window() {
-        apps.push("files");
-    }
-    if has_any(&["winstore.app.exe"]) {
-        apps.push("store");
-    }
-    if has_any(&["notepad.exe"]) {
-        apps.push("notes");
-    }
-    if has_any(&["todos.exe"]) {
-        apps.push("tasks");
-    }
-    if has_any(&["windowsterminal.exe", "wt.exe"]) {
-        apps.push("terminal");
-    }
-    if has_any(&["systemsettings.exe"]) {
-        apps.push("settings");
-    }
-    if names.iter().any(|name| name.starts_with("whatsapp")) {
-        apps.push("chat");
-    }
-    if has_any(&["steam.exe", "xboxpcapp.exe"]) {
-        apps.push("games");
-    }
-
-    apps.into_iter().map(str::to_string).collect()
+    Vec::new()
 }
 
 #[tauri::command]
@@ -229,7 +229,7 @@ fn launch_dock_app(id: String) -> Result<(), String> {
 
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
-    std::thread::spawn(move || {
+    thread::spawn(move || {
         if shell::confirm_quit() {
             app.exit(0);
         }
@@ -351,6 +351,8 @@ fn create_overlay_windows(app: &tauri::App) -> tauri::Result<()> {
         shell::start_dock_clickthrough(dock.clone(), pill_left, pill_top, pill_right, pill_bottom);
     }
 
+    start_system_monitor(app.handle().clone());
+
     Ok(())
 }
 
@@ -380,6 +382,7 @@ pub fn run() {
 
     app.run(|_handle, event| {
         if let tauri::RunEvent::Exit = event {
+            MONITOR_RUNNING.store(false, Ordering::SeqCst);
             shell::shutdown();
         }
     });
