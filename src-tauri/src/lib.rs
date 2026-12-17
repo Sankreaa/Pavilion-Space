@@ -1,3 +1,4 @@
+mod media;
 mod shell;
 mod system_status;
 mod taskbar;
@@ -17,7 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const TOPBAR_HEIGHT: f64 = 30.0;
-const TOPBAR_EXPANDED_HEIGHT: f64 = 280.0;
+const TOPBAR_EXPANDED_HEIGHT: f64 = 340.0;
 const DOCK_WINDOW_HEIGHT: f64 = 112.0;
 const DOCK_BOTTOM_MARGIN: f64 = 8.0;
 const DOCK_PILL_HEIGHT: f64 = 56.0;
@@ -176,6 +177,7 @@ fn start_system_monitor(app: tauri::AppHandle) {
         let mut last_title = String::new();
         let mut last_taskbar_fp: Option<u64> = None;
         let mut last_status: Option<system_status::SystemStatus> = None;
+        let mut last_media: Option<Option<media::MediaInfo>> = None;
 
         while MONITOR_RUNNING.load(Ordering::Relaxed) {
             // Fullscreen detection every 250ms
@@ -199,7 +201,7 @@ fn start_system_monitor(app: tauri::AppHandle) {
                 system_status::refresh_wifi();
             }
 
-            // Network + System status + Taskbar every 1000ms (4 x 250ms)
+            // Network + System status + Media + Taskbar every 1000ms (4 x 250ms)
             if tick % 4 == 0 {
                 let net_state = app.state::<Mutex<NetworkState>>();
                 let stats = sample_network_stats(&net_state);
@@ -209,6 +211,12 @@ fn start_system_monitor(app: tauri::AppHandle) {
                 if last_status.as_ref() != Some(&status) {
                     let _ = app.emit("pavilion://system-status", &status);
                     last_status = Some(status);
+                }
+
+                let current_media = media::read_media_info();
+                if last_media.as_ref() != Some(¤t_media) {
+                    let _ = app.emit("pavilion://media", ¤t_media);
+                    last_media = Some(current_media);
                 }
 
                 let items = taskbar::list_taskbar_items();
@@ -271,6 +279,26 @@ fn set_dock_menu_open(open: bool) {
 #[tauri::command]
 fn get_system_status() -> system_status::SystemStatus {
     system_status::read_system_status()
+}
+
+#[tauri::command]
+fn get_system_monitor() -> system_status::SystemMonitorStats {
+    system_status::read_system_monitor()
+}
+
+#[tauri::command]
+fn get_media_info() -> Option<media::MediaInfo> {
+    media::read_media_info()
+}
+
+#[tauri::command]
+fn media_control(
+    app: tauri::AppHandle,
+    action: String,
+) -> Result<Option<media::MediaInfo>, String> {
+    let updated = media::media_control(&action)?;
+    let _ = app.emit("pavilion://media", &updated);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -529,6 +557,9 @@ pub fn run() {
             set_topbar_expanded,
             set_dock_menu_open,
             get_system_status,
+            get_system_monitor,
+            get_media_info,
+            media_control,
             toggle_mute,
             set_volume,
             get_autostart,
