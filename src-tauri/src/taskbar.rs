@@ -36,14 +36,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, EnumChildWindows, EnumWindows, GetForegroundWindow, GetIconInfo, GetWindow,
     GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetForegroundWindow,
-    SetWindowPlacement, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER, ICONINFO, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
-    SW_SHOWNORMAL, WINDOWPLACEMENT, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    SetLayeredWindowAttributes, SetWindowLongW, SetWindowPlacement, SetWindowPos, ShowWindow,
+    GWL_EXSTYLE, GW_OWNER, ICONINFO, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    WINDOWPLACEMENT, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
 };
 
 const APPS_FOLDER_PREFIX: &str = "shell:AppsFolder\\";
-const ANIM_FRAMES: u32 = 16;
-const ANIM_FRAME_SLEEP: Duration = Duration::from_millis(11);
+const ANIM_FRAMES: u32 = 18;
+const ANIM_FRAME_SLEEP: Duration = Duration::from_millis(10);
 
 #[derive(Serialize, Clone)]
 pub struct TaskbarItem {
@@ -516,7 +517,48 @@ pub fn list_taskbar_items() -> Vec<TaskbarItem> {
     items
 }
 
-/// Smoothly shrinks & slides a window into its dock icon, then minimizes it while preserving its real bounds.
+/// Temporarily enables WS_EX_LAYERED for smooth alpha-fade transitions and restores original style afterward.
+struct LayeredFadeGuard {
+    handle: HWND,
+    orig_ex_style: i32,
+    added_layered: bool,
+}
+
+impl LayeredFadeGuard {
+    unsafe fn begin(handle: HWND, initial_alpha: u8) -> Self {
+        let orig_ex_style = GetWindowLongW(handle, GWL_EXSTYLE);
+        let added_layered = (orig_ex_style as u32 & WS_EX_LAYERED) == 0;
+        if added_layered {
+            SetWindowLongW(handle, GWL_EXSTYLE, orig_ex_style | (WS_EX_LAYERED as i32));
+        }
+        SetLayeredWindowAttributes(handle, 0, initial_alpha, LWA_ALPHA);
+        Self {
+            handle,
+            orig_ex_style,
+            added_layered,
+        }
+    }
+
+    #[inline]
+    unsafe fn set_alpha(&self, alpha: u8) {
+        SetLayeredWindowAttributes(self.handle, 0, alpha, LWA_ALPHA);
+    }
+}
+
+impl Drop for LayeredFadeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if IsWindow(self.handle) != 0 {
+                SetLayeredWindowAttributes(self.handle, 0, 255, LWA_ALPHA);
+                if self.added_layered {
+                    SetWindowLongW(self.handle, GWL_EXSTYLE, self.orig_ex_style);
+                }
+            }
+        }
+    }
+}
+
+/// Smoothly shrinks, slides, and fades a window into its dock icon (macOS Scale + Fade effect).
 fn animate_minimize(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
     thread::spawn(move || unsafe {
         let handle = raw_hwnd as HWND;
@@ -570,18 +612,23 @@ fn animate_minimize(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
             );
         }
 
-        let end_w = 120.0;
-        let end_h = 80.0;
+        let fade_guard = LayeredFadeGuard::begin(handle, 255);
+
+        let end_w = 110.0;
+        let end_h = 72.0;
         let end_x = icon_x as f64 - end_w / 2.0;
         let end_y = icon_y as f64 - end_h;
 
         for step in 1..=ANIM_FRAMES {
             let t = step as f64 / ANIM_FRAMES as f64;
             let eased = t * t * t; // ease-in cubic: accelerates cleanly into dock
+            let alpha = ((1.0 - t * t) * 255.0).clamp(0.0, 255.0).round() as u8;
             let x = lerp(start_x, end_x, eased);
             let y = lerp(start_y, end_y, eased);
             let w = lerp(start_w, end_w, eased).max(64);
             let h = lerp(start_h, end_h, eased).max(48);
+
+            fade_guard.set_alpha(alpha);
             SetWindowPos(
                 handle,
                 std::ptr::null_mut(),
@@ -595,6 +642,7 @@ fn animate_minimize(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
         }
 
         ShowWindow(handle, SW_MINIMIZE);
+        drop(fade_guard);
 
         // Restore saved normal position so Windows/Alt+Tab never remembers the tiny shrunk size.
         if has_wp {
@@ -604,7 +652,7 @@ fn animate_minimize(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
     });
 }
 
-/// Smoothly expands & lifts a minimized window out of its dock icon back to its original position.
+/// Smoothly expands, lifts, and fades in a minimized window out of its dock icon.
 fn animate_restore(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
     thread::spawn(move || unsafe {
         let handle = raw_hwnd as HWND;
@@ -637,10 +685,12 @@ fn animate_restore(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
         let end_w = (target_rect.right - target_rect.left).max(200) as f64;
         let end_h = (target_rect.bottom - target_rect.top).max(140) as f64;
 
-        let start_w = 120.0;
-        let start_h = 80.0;
+        let start_w = 110.0;
+        let start_h = 72.0;
         let start_x = icon_x as f64 - start_w / 2.0;
         let start_y = icon_y as f64 - start_h;
+
+        let fade_guard = LayeredFadeGuard::begin(handle, 0);
 
         ShowWindow(handle, SW_SHOWNOACTIVATE);
         SetWindowPos(
@@ -656,10 +706,13 @@ fn animate_restore(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
         for step in 1..=ANIM_FRAMES {
             let t = step as f64 / ANIM_FRAMES as f64;
             let eased = 1.0 - (1.0 - t).powi(3); // ease-out cubic: brisk pop-out & gentle settle
+            let fade_in = 1.0 - (1.0 - t) * (1.0 - t); // ease-out quad: crisp fade-in
+            let alpha = (fade_in * 255.0).clamp(0.0, 255.0).round() as u8;
             let x = lerp(start_x, end_x, eased);
             let y = lerp(start_y, end_y, eased);
             let w = lerp(start_w, end_w, eased).max(64);
             let h = lerp(start_h, end_h, eased).max(48);
+
             SetWindowPos(
                 handle,
                 std::ptr::null_mut(),
@@ -669,8 +722,11 @@ fn animate_restore(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
                 h,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            fade_guard.set_alpha(alpha);
             thread::sleep(ANIM_FRAME_SLEEP);
         }
+
+        drop(fade_guard);
 
         if should_maximize {
             ShowWindow(handle, SW_MAXIMIZE);
