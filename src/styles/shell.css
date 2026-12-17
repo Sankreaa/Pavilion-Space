@@ -210,12 +210,50 @@ button {
   animation: dock-bounce 0.34s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
+.dock__item.is-minimizing {
+  animation: dock-minimize 0.32s cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.dock__item.is-restoring {
+  animation: dock-restore 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 @keyframes dock-bounce {
   0% {
     transform: translateY(0) scale(1);
   }
   45% {
     transform: translateY(-9px) scale(1.06);
+  }
+  100% {
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes dock-minimize {
+  0% {
+    transform: translateY(0) scale(1);
+  }
+  40% {
+    transform: translateY(4px) scale(0.84, 0.78);
+  }
+  75% {
+    transform: translateY(-2px) scale(1.04, 1.03);
+  }
+  100% {
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes dock-restore {
+  0% {
+    transform: translateY(2px) scale(0.9);
+  }
+  45% {
+    transform: translateY(-11px) scale(1.12);
+  }
+  75% {
+    transform: translateY(-2px) scale(0.98);
   }
   100% {
     transform: translateY(0) scale(1);
@@ -275,4 +313,10 @@ button {
   border-radius: 50%;
   background: #fff;
   box-shadow: 0 0 6px rgba(255, 255, 255, 0.8);
+}
+
+.dock__running.is-minimized {
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  box-shadow: none;
 }
