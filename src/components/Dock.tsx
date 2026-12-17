@@ -39,7 +39,7 @@ const PREVIEW_DOCK_APPS: StaticDockApp[] = [
   { id: "chat", label: "Chat", icon: <ChatIcon /> },
   { id: "games", label: "Games", icon: <GamesIcon /> },
   { id: "desktop", label: "Show Desktop", icon: <PavilionIcon /> },
-  { id: "trash", label: "Trash", icon: <TrashIcon /> },
+  { id: "trash", label: "Recycle Bin", icon: <TrashIcon /> },
 ];
 
 export function Dock() {
@@ -72,7 +72,10 @@ export function Dock() {
               activateTaskbarItem(item.target, item.hwnd);
             }}
           >
-            <span className="dock__icon">
+            <span
+              className="dock__icon"
+              style={{ display: "grid", placeItems: "center" }}
+            >
               {item.iconDataUrl ? (
                 <img
                   src={item.iconDataUrl}
@@ -96,6 +99,36 @@ export function Dock() {
             {item.running && <span className="dock__running" aria-hidden="true" />}
           </button>
         ))}
+
+        <span
+          aria-hidden="true"
+          style={{
+            width: 1,
+            height: 26,
+            margin: "0 3px",
+            background: "rgba(255, 255, 255, 0.16)",
+            borderRadius: 1,
+            flexShrink: 0,
+          }}
+        />
+
+        <button
+          type="button"
+          className={`dock__item${bouncing === "trash" ? " is-bouncing" : ""}`}
+          aria-label="Recycle Bin"
+          title=""
+          onClick={() => {
+            triggerBounce("trash");
+            launchDockApp("trash");
+          }}
+        >
+          <span className="dock__icon">
+            <TrashIcon />
+          </span>
+          <span className="dock__tooltip" role="tooltip">
+            Recycle Bin
+          </span>
+        </button>
       </nav>
     );
   }
