@@ -1,0 +1,268 @@
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body {
+  background: transparent;
+  overflow: hidden;
+}
+
+body {
+  font-family:
+    "Inter Variable",
+    "Inter",
+    "Segoe UI Variable",
+    "Segoe UI",
+    system-ui,
+    -apple-system,
+    sans-serif;
+  color: var(--bar-fg);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+button {
+  font-family: inherit;
+}
+
+/* ------------------------------------------------------------------ */
+/* Top bar                                                             */
+/* ------------------------------------------------------------------ */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  height: var(--bar-height);
+  padding: 0 14px;
+  background: var(--bar-bg);
+  color: var(--bar-fg);
+  font-size: var(--bar-font-size);
+  font-weight: 600;
+  letter-spacing: -0.1px;
+  line-height: 1;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.topbar__left {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.topbar__power {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--bar-fg);
+  cursor: pointer;
+}
+
+.topbar__power:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.topbar__power:active {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.topbar__app {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 700;
+}
+
+.topbar__menus {
+  display: flex;
+  align-items: center;
+  gap: 15px;
+  margin-left: 3px;
+  min-width: 0;
+}
+
+.topbar__menu {
+  padding: 2px 1px;
+  border: 0;
+  background: transparent;
+  color: var(--bar-fg);
+  font-size: var(--bar-font-size);
+  font-weight: 600;
+  letter-spacing: -0.1px;
+  cursor: default;
+  transition: opacity 0.12s ease;
+}
+
+.topbar__menu:hover {
+  opacity: 0.7;
+}
+
+.topbar__center {
+  flex: 1;
+}
+
+.topbar__right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.topbar__rec {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-green);
+  box-shadow: 0 0 6px rgba(53, 208, 127, 0.65);
+}
+
+.topbar__net {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.topbar__sigma {
+  font-weight: 600;
+  opacity: 0.92;
+}
+
+.topbar__mic {
+  color: var(--accent-orange);
+  fill: rgba(255, 122, 26, 0.28);
+}
+
+.topbar__right svg {
+  flex: none;
+}
+
+.topbar__date,
+.topbar__time {
+  font-weight: 600;
+}
+
+/* ------------------------------------------------------------------ */
+/* Dock                                                                */
+/* ------------------------------------------------------------------ */
+
+.dock {
+  display: flex;
+  align-items: center;
+  gap: var(--dock-gap);
+  padding: var(--dock-padding-y) var(--dock-padding-x);
+  border: 1px solid var(--dock-border);
+  border-radius: var(--dock-radius);
+  background: var(--dock-bg);
+  box-shadow:
+    0 14px 32px rgba(0, 0, 0, 0.42),
+    0 2px 6px rgba(0, 0, 0, 0.3);
+}
+
+.dock__item {
+  position: relative;
+  width: var(--dock-icon-size);
+  height: var(--dock-icon-size);
+  padding: 0;
+  border: 0;
+  border-radius: var(--dock-icon-radius);
+  background: transparent;
+  cursor: pointer;
+  transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.dock__item:hover {
+  transform: translateY(-4px) scale(1.06);
+}
+
+.dock__item:active {
+  transform: translateY(-1px) scale(0.97);
+}
+
+.dock__item.is-bouncing {
+  animation: dock-bounce 0.34s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes dock-bounce {
+  0% {
+    transform: translateY(0) scale(1);
+  }
+  45% {
+    transform: translateY(-9px) scale(1.06);
+  }
+  100% {
+    transform: translateY(0) scale(1);
+  }
+}
+
+.dock__icon {
+  display: block;
+  width: var(--dock-icon-size);
+  height: var(--dock-icon-size);
+  border-radius: var(--dock-icon-radius);
+  overflow: hidden;
+  box-shadow:
+    0 2px 4px rgba(0, 0, 0, 0.3),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+.dock__icon svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.dock__tooltip {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 10px);
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: var(--dock-tooltip-bg);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(-50%, 4px);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  transition:
+    opacity 0.12s ease,
+    transform 0.12s ease;
+}
+
+.dock__item:hover .dock__tooltip {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+.dock__running {
+  position: absolute;
+  left: 50%;
+  bottom: -5px;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 0 6px rgba(255, 255, 255, 0.8);
+}

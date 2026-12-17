@@ -1,0 +1,155 @@
+import { useEffect, useState } from "react";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+
+export interface NetworkStats {
+  downBps: number;
+  upBps: number;
+  totalBytes: number;
+}
+
+interface RawNetworkStats {
+  down_bps: number;
+  up_bps: number;
+  total_bytes: number;
+}
+
+/** Values shown in the browser design preview (matching the reference). */
+const PREVIEW_STATS: NetworkStats = {
+  downBps: 15.9 * 1024,
+  upBps: 0,
+  totalBytes: 3.59 * 1024 ** 3,
+};
+
+const PREVIEW_TITLE = "Nautilus";
+
+export function useNetworkStats(): NetworkStats {
+  const [stats, setStats] = useState<NetworkStats>(PREVIEW_STATS);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+
+    let cancelled = false;
+
+    const tick = async () => {
+      try {
+        const raw = await invoke<RawNetworkStats>("network_stats");
+        if (!cancelled) {
+          setStats({
+            downBps: raw.down_bps,
+            upBps: raw.up_bps,
+            totalBytes: raw.total_bytes,
+          });
+        }
+      } catch {
+        // Keep the last known values if the poll fails.
+      }
+    };
+
+    void tick();
+    const id = window.setInterval(tick, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, []);
+
+  return stats;
+}
+
+export function useActiveWindowTitle(): string {
+  const [title, setTitle] = useState(PREVIEW_TITLE);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+
+    let cancelled = false;
+
+    const tick = async () => {
+      try {
+        const next = await invoke<string>("active_window");
+        if (!cancelled && next) setTitle(next);
+      } catch {
+        // Ignore transient Win32 query failures.
+      }
+    };
+
+    void tick();
+    const id = window.setInterval(tick, 800);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, []);
+
+  return title;
+}
+
+/** Dock ids of running apps. Falls back to the reference "Chat is open" in preview. */
+const PREVIEW_RUNNING = ["chat"];
+
+export function useRunningDockApps(): ReadonlySet<string> {
+  const [running, setRunning] = useState<ReadonlySet<string>>(
+    () => new Set(PREVIEW_RUNNING),
+  );
+
+  useEffect(() => {
+    if (!isTauri()) return;
+
+    let cancelled = false;
+
+    const tick = async () => {
+      try {
+        const ids = await invoke<string[]>("running_apps");
+        if (!cancelled) setRunning(new Set(ids));
+      } catch {
+        // Keep the last known set if the poll fails.
+      }
+    };
+
+    void tick();
+    const id = window.setInterval(tick, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, []);
+
+  return running;
+}
+
+/** Launch the real Windows app / system action behind a dock item. */
+export function launchDockApp(id: string): void {
+  if (!isTauri()) return;
+  void invoke("launch_dock_app", { id }).catch((error) => {
+    console.warn(`Pavilion: could not launch dock app "${id}"`, error);
+  });
+}
+
+/** Ask the native shell to confirm quitting (restores the Windows taskbar). */
+export function quitPavilion(): void {
+  if (!isTauri()) return;
+  void invoke("quit_app").catch(() => {});
+}
+
+export function formatSpeed(bytesPerSecond: number): string {
+  if (bytesPerSecond >= 1024 ** 2) {
+    return `${(bytesPerSecond / 1024 ** 2).toFixed(1)} MB/s`;
+  }
+  if (bytesPerSecond >= 1024) {
+    return `${(bytesPerSecond / 1024).toFixed(1)} KB/s`;
+  }
+  return `${Math.max(0, Math.round(bytesPerSecond))} B/s`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes >= 1024 ** 3) {
+    return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+  }
+  if (bytes >= 1024 ** 2) {
+    return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${Math.max(0, Math.round(bytes))} B`;
+}

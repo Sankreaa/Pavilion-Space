@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Capability for the Pavilion Space overlay windows",
+  "windows": ["topbar", "dock"],
+  "permissions": ["core:default"]
+}

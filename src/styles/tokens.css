@@ -1,0 +1,28 @@
+:root {
+  /* Top bar */
+  --bar-height: 30px;
+  --bar-bg: #000000;
+  --bar-fg: #ffffff;
+  --bar-font-size: 13px;
+
+  /* Dock */
+  --dock-bg: rgba(9, 9, 11, 0.96);
+  --dock-border: rgba(255, 255, 255, 0.08);
+  --dock-radius: 18px;
+  --dock-padding-y: 7px;
+  --dock-padding-x: 8px;
+  --dock-gap: 6px;
+  --dock-icon-size: 40px;
+  --dock-icon-radius: 10px;
+  --dock-tooltip-bg: rgba(16, 16, 20, 0.96);
+
+  /* Accents */
+  --accent-green: #35d07f;
+  --accent-orange: #ff7a1a;
+
+  /* Preview canvas (from reference) */
+  --ref-pink: #ff8ac7;
+  --ref-cyan: #55c6f6;
+  --ref-yellow: #ffe34d;
+  --ref-ink: #1b3a5b;
+}

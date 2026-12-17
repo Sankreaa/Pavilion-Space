@@ -1,0 +1,26 @@
+[package]
+name = "pavilion-space"
+version = "0.1.0"
+description = "Pavilion Space — custom top bar and dock shell for Windows"
+authors = ["Sankreaa"]
+edition = "2021"
+
+[lib]
+name = "pavilion_space_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = "0.40"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Threading",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }

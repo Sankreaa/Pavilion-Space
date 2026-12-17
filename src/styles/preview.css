@@ -1,0 +1,57 @@
+/* Reference-style preview canvas (browser only, not part of the real overlay) */
+
+.preview-desktop {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background: var(--ref-pink);
+}
+
+.preview-panels {
+  position: absolute;
+  top: var(--bar-height);
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: grid;
+  grid-template-columns: 0.92fr 1.48fr 0.92fr;
+  gap: clamp(20px, 2.4vw, 46px);
+  padding: 4px clamp(48px, 5.6vw, 108px) clamp(92px, 11vh, 128px);
+}
+
+.preview-panel {
+  min-width: 0;
+  border: 2px solid var(--ref-yellow);
+  border-radius: 12px;
+  background: var(--ref-cyan);
+}
+
+.preview-panel--center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+
+.preview-panel--center span {
+  padding: 0 16px;
+  color: var(--ref-ink);
+  font-size: clamp(16px, 1.35vw, 24px);
+  font-weight: 500;
+  letter-spacing: -0.1px;
+}
+
+.preview-topbar-slot {
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: var(--bar-height);
+  z-index: 20;
+}
+
+.preview-dock-slot {
+  position: fixed;
+  left: 50%;
+  bottom: 10px;
+  z-index: 20;
+  transform: translateX(-50%);
+}

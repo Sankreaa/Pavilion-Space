@@ -1,0 +1,9 @@
+/* Fills the transparent dock overlay window; pill sits at the bottom center. */
+.dock-window {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  padding-bottom: 8px;
+}
