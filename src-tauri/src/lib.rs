@@ -17,7 +17,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const TOPBAR_HEIGHT: f64 = 30.0;
-const DOCK_WINDOW_HEIGHT: f64 = 104.0;
+const TOPBAR_EXPANDED_HEIGHT: f64 = 280.0;
+const DOCK_WINDOW_HEIGHT: f64 = 112.0;
 const DOCK_BOTTOM_MARGIN: f64 = 8.0;
 const DOCK_PILL_HEIGHT: f64 = 56.0;
 const DOCK_ICON_SIZE: f64 = 40.0;
@@ -29,13 +30,16 @@ const DOCK_RESERVED_HEIGHT: f64 = DOCK_PILL_HEIGHT + DOCK_BOTTOM_MARGIN;
 
 const MONITOR_TICK: Duration = Duration::from_millis(250);
 
+static MONITOR_PHYS_X: AtomicI32 = AtomicI32::new(0);
+static MONITOR_PHYS_Y: AtomicI32 = AtomicI32::new(0);
 static MONITOR_PHYS_W: AtomicI32 = AtomicI32::new(1920);
+static MONITOR_PHYS_H: AtomicI32 = AtomicI32::new(1080);
 static MONITOR_SCALE_MILLI: AtomicI32 = AtomicI32::new(1000);
 static MONITOR_RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn pill_width_logical(item_count: usize) -> f64 {
-    let count = (item_count + 1).max(1) as f64; // +1 untuk Recycle Bin di pojok kanan
+    let count = (item_count + 1).max(1) as f64;
     DOCK_BORDER * 2.0
         + DOCK_PADDING_X * 2.0
         + DOCK_ICON_SIZE * count
@@ -44,11 +48,12 @@ fn pill_width_logical(item_count: usize) -> f64 {
 }
 
 fn sync_dock_pill_width(item_count: usize) {
+    let phys_x = MONITOR_PHYS_X.load(Ordering::Relaxed);
     let phys_w = MONITOR_PHYS_W.load(Ordering::Relaxed);
     let scale = MONITOR_SCALE_MILLI.load(Ordering::Relaxed) as f64 / 1000.0;
     let pill_w_phys = ((pill_width_logical(item_count) * scale).round() as i32)
         .clamp(1, (phys_w - 16).max(1));
-    let left = (phys_w - pill_w_phys) / 2;
+    let left = phys_x + (phys_w - pill_w_phys) / 2;
     shell::update_dock_pill_bounds(left, left + pill_w_phys);
 }
 
@@ -173,20 +178,36 @@ fn start_system_monitor(app: tauri::AppHandle) {
         let mut last_status: Option<system_status::SystemStatus> = None;
 
         while MONITOR_RUNNING.load(Ordering::Relaxed) {
+            // Fullscreen detection every 250ms
+            let is_fs = shell::is_foreground_fullscreen(
+                MONITOR_PHYS_X.load(Ordering::Relaxed),
+                MONITOR_PHYS_Y.load(Ordering::Relaxed),
+                MONITOR_PHYS_W.load(Ordering::Relaxed),
+                MONITOR_PHYS_H.load(Ordering::Relaxed),
+            );
+            shell::set_fullscreen_active(is_fs);
+
+            // Active window check every 250ms
             let title = read_active_window_title();
             if title != last_title {
                 let _ = app.emit("pavilion://active-window", &title);
                 last_title = title;
             }
 
+            // Refresh Wi-Fi SSID & signal every 10s (40 x 250ms)
+            if tick % 40 == 0 {
+                system_status::refresh_wifi();
+            }
+
+            // Network + System status + Taskbar every 1000ms (4 x 250ms)
             if tick % 4 == 0 {
                 let net_state = app.state::<Mutex<NetworkState>>();
                 let stats = sample_network_stats(&net_state);
                 let _ = app.emit("pavilion://network", stats);
 
                 let status = system_status::read_system_status();
-                if last_status != Some(status) {
-                    let _ = app.emit("pavilion://system-status", status);
+                if last_status.as_ref() != Some(&status) {
+                    let _ = app.emit("pavilion://system-status", &status);
                     last_status = Some(status);
                 }
 
@@ -221,6 +242,33 @@ fn dock_visible() -> bool {
 }
 
 #[tauri::command]
+fn get_autohide_dock() -> bool {
+    shell::is_autohide_dock()
+}
+
+#[tauri::command]
+fn set_autohide_dock(enabled: bool) -> bool {
+    shell::set_autohide_dock(enabled);
+    enabled
+}
+
+#[tauri::command]
+fn set_topbar_expanded(expanded: bool) {
+    let scale = MONITOR_SCALE_MILLI.load(Ordering::Relaxed) as f64 / 1000.0;
+    let h = if expanded {
+        TOPBAR_EXPANDED_HEIGHT
+    } else {
+        TOPBAR_HEIGHT
+    };
+    shell::set_topbar_height(((h * scale).round() as i32).max(1));
+}
+
+#[tauri::command]
+fn set_dock_menu_open(open: bool) {
+    shell::set_dock_menu_open(open);
+}
+
+#[tauri::command]
 fn get_system_status() -> system_status::SystemStatus {
     system_status::read_system_status()
 }
@@ -228,8 +276,33 @@ fn get_system_status() -> system_status::SystemStatus {
 #[tauri::command]
 fn toggle_mute(app: tauri::AppHandle) -> Result<system_status::SystemStatus, String> {
     let updated = system_status::toggle_mute()?;
-    let _ = app.emit("pavilion://system-status", updated);
+    let _ = app.emit("pavilion://system-status", &updated);
     Ok(updated)
+}
+
+#[tauri::command]
+fn set_volume(
+    app: tauri::AppHandle,
+    percent: u8,
+) -> Result<system_status::SystemStatus, String> {
+    let updated = system_status::set_volume(percent)?;
+    let _ = app.emit("pavilion://system-status", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn get_autostart() -> bool {
+    system_status::is_autostart_enabled()
+}
+
+#[tauri::command]
+fn set_autostart(enabled: bool) -> Result<bool, String> {
+    system_status::set_autostart_enabled(enabled)
+}
+
+#[tauri::command]
+fn close_window(hwnd: isize) -> Result<(), String> {
+    shell::close_window(hwnd)
 }
 
 #[tauri::command]
@@ -293,21 +366,26 @@ fn work_area() -> Option<(i32, i32, i32, i32)> {
 }
 
 fn create_overlay_windows(app: &tauri::App) -> tauri::Result<()> {
-    let monitor = app.primary_monitor()?;
-    let (phys_w, phys_h, scale) = match monitor {
+    let primary = app.primary_monitor()?;
+    let (phys_x, phys_y, phys_w, phys_h, scale) = match &primary {
         Some(monitor) => (
+            monitor.position().x,
+            monitor.position().y,
             monitor.size().width as i32,
             monitor.size().height as i32,
             monitor.scale_factor(),
         ),
-        None => (1920, 1080, 1.0),
+        None => (0, 0, 1920, 1080, 1.0),
     };
 
+    MONITOR_PHYS_X.store(phys_x, Ordering::Relaxed);
+    MONITOR_PHYS_Y.store(phys_y, Ordering::Relaxed);
     MONITOR_PHYS_W.store(phys_w, Ordering::Relaxed);
+    MONITOR_PHYS_H.store(phys_h, Ordering::Relaxed);
     MONITOR_SCALE_MILLI.store((scale * 1000.0).round() as i32, Ordering::Relaxed);
 
     let replace_taskbar = shell::should_replace_taskbar();
-    let autohide_dock = shell::should_autohide_dock();
+    let autohide_dock = shell::init_autohide_dock();
     let screen_w = phys_w as f64 / scale;
     let dock_window_w = (screen_w - 32.0).clamp(600.0, 1600.0);
 
@@ -321,20 +399,20 @@ fn create_overlay_windows(app: &tauri::App) -> tauri::Result<()> {
     };
 
     let work_bottom_phys = if replace_taskbar {
-        phys_h
+        phys_y + phys_h
     } else {
         work_area()
             .map(|(_, _, _, bottom)| bottom)
-            .unwrap_or(phys_h)
+            .unwrap_or(phys_y + phys_h)
     };
 
-    let dock_x_phys = ((phys_w - dock_phys_w) / 2).max(0);
-    let dock_y_phys = (work_bottom_phys - dock_phys_h).max(0);
+    let dock_x_phys = phys_x + ((phys_w - dock_phys_w) / 2).max(0);
+    let dock_y_phys = (work_bottom_phys - dock_phys_h).max(phys_y);
 
     let topbar = WebviewWindowBuilder::new(app, "topbar", WebviewUrl::App("topbar.html".into()))
         .title("Pavilion Top Bar")
         .inner_size(screen_w, TOPBAR_HEIGHT)
-        .position(0.0, 0.0)
+        .position(phys_x as f64 / scale, phys_y as f64 / scale)
         .decorations(false)
         .transparent(true)
         .always_on_top(true)
@@ -360,8 +438,42 @@ fn create_overlay_windows(app: &tauri::App) -> tauri::Result<()> {
     let topbar_hwnd = topbar.hwnd().map(|hwnd| hwnd.0 as isize).unwrap_or(0);
     let dock_hwnd = dock.hwnd().map(|hwnd| hwnd.0 as isize).unwrap_or(0);
 
-    shell::place_topbar(topbar_hwnd, 0, 0, phys_w, top_phys_h);
+    shell::place_topbar(topbar_hwnd, phys_x, phys_y, phys_w, top_phys_h);
     shell::place_dock(dock_hwnd, dock_x_phys, dock_y_phys, dock_phys_w, dock_phys_h);
+
+    // Multi-monitor: add a top bar on every secondary monitor
+    if let Ok(monitors) = app.available_monitors() {
+        for (idx, mon) in monitors.into_iter().enumerate() {
+            let mx = mon.position().x;
+            let my = mon.position().y;
+            let mw = mon.size().width as i32;
+            let mscale = mon.scale_factor();
+            if mx == phys_x && my == phys_y {
+                continue;
+            }
+            let m_top_h = ((TOPBAR_HEIGHT * mscale).round() as i32).max(1);
+            if let Ok(extra) = WebviewWindowBuilder::new(
+                app,
+                format!("topbar-mon-{idx}"),
+                WebviewUrl::App("topbar.html".into()),
+            )
+            .title("Pavilion Top Bar")
+            .inner_size(mw as f64 / mscale, TOPBAR_HEIGHT)
+            .position(mx as f64 / mscale, my as f64 / mscale)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .shadow(false)
+            .focused(false)
+            .build()
+            {
+                let hwnd = extra.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+                shell::add_secondary_topbar(hwnd, mx, my, mw, m_top_h);
+            }
+        }
+    }
 
     if replace_taskbar && topbar_hwnd != 0 && dock_hwnd != 0 {
         shell::hide_native_taskbar();
@@ -381,7 +493,7 @@ fn create_overlay_windows(app: &tauri::App) -> tauri::Result<()> {
         let initial_w = ((pill_width_logical(12) * scale).round() as i32).max(1);
         let pill_h_phys = ((DOCK_PILL_HEIGHT * scale).round() as i32).max(1);
         let margin_phys = ((DOCK_BOTTOM_MARGIN * scale).round() as i32).max(1);
-        let pill_left = (phys_w - initial_w) / 2;
+        let pill_left = phys_x + (phys_w - initial_w) / 2;
         let pill_right = pill_left + initial_w;
         let pill_bottom = dock_y_phys + dock_phys_h - margin_phys;
         let pill_top = pill_bottom - pill_h_phys;
@@ -392,7 +504,6 @@ fn create_overlay_windows(app: &tauri::App) -> tauri::Result<()> {
             pill_right,
             pill_bottom,
             work_bottom_phys,
-            autohide_dock,
         );
     }
 
@@ -413,8 +524,16 @@ pub fn run() {
             network_stats,
             active_window,
             dock_visible,
+            get_autohide_dock,
+            set_autohide_dock,
+            set_topbar_expanded,
+            set_dock_menu_open,
             get_system_status,
             toggle_mute,
+            set_volume,
+            get_autostart,
+            set_autostart,
+            close_window,
             taskbar_items,
             activate_taskbar_item,
             running_apps,
