@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useRef, useState, type MouseEvent, type ReactNode } from "react";
 import {
   BrowserIcon,
   CalendarIcon,
@@ -27,6 +27,13 @@ interface StaticDockApp {
   icon: ReactNode;
 }
 
+type ItemAnimKind = "bounce" | "minimize" | "restore";
+
+interface ActiveAnim {
+  id: string;
+  kind: ItemAnimKind;
+}
+
 const PREVIEW_DOCK_APPS: StaticDockApp[] = [
   { id: "browser", label: "Browser", icon: <BrowserIcon /> },
   { id: "calendar", label: "Calendar", icon: <CalendarIcon /> },
@@ -42,17 +49,45 @@ const PREVIEW_DOCK_APPS: StaticDockApp[] = [
   { id: "trash", label: "Recycle Bin", icon: <TrashIcon /> },
 ];
 
+function animClassFor(anim: ActiveAnim | null, id: string): string {
+  if (!anim || anim.id !== id) return "";
+  if (anim.kind === "minimize") return " is-minimizing";
+  if (anim.kind === "restore") return " is-restoring";
+  return " is-bouncing";
+}
+
 export function Dock() {
-  const [bouncing, setBouncing] = useState<string | null>(null);
+  const [anim, setAnim] = useState<ActiveAnim | null>(null);
   const timer = useRef<number | null>(null);
   const visible = useDockVisible();
   const taskbarItems = useTaskbarItems();
   const runningStatic = useRunningDockApps();
 
-  const triggerBounce = (id: string) => {
+  const triggerAnim = (id: string, kind: ItemAnimKind) => {
     if (timer.current !== null) window.clearTimeout(timer.current);
-    setBouncing(id);
-    timer.current = window.setTimeout(() => setBouncing(null), 340);
+    setAnim({ id, kind });
+    timer.current = window.setTimeout(() => setAnim(null), 380);
+  };
+
+  const handleTaskbarClick = async (
+    event: MouseEvent<HTMLButtonElement>,
+    id: string,
+    target: string,
+    hwnd: number | null,
+  ) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const iconX = Math.round((window.screenX + rect.left + rect.width / 2) * dpr);
+    const iconY = Math.round((window.screenY + rect.top + rect.height / 2) * dpr);
+
+    const action = await activateTaskbarItem(target, hwnd, iconX, iconY);
+    if (action === "minimized") {
+      triggerAnim(id, "minimize");
+    } else if (action === "restored") {
+      triggerAnim(id, "restore");
+    } else {
+      triggerAnim(id, "bounce");
+    }
   };
 
   const dockClass = `dock${visible ? "" : " is-hidden"}`;
@@ -64,12 +99,11 @@ export function Dock() {
           <button
             key={item.id}
             type="button"
-            className={`dock__item${bouncing === item.id ? " is-bouncing" : ""}`}
+            className={`dock__item${animClassFor(anim, item.id)}`}
             aria-label={item.label}
             title=""
-            onClick={() => {
-              triggerBounce(item.id);
-              activateTaskbarItem(item.target, item.hwnd);
+            onClick={(e) => {
+              void handleTaskbarClick(e, item.id, item.target, item.hwnd);
             }}
           >
             <span
@@ -94,9 +128,14 @@ export function Dock() {
               )}
             </span>
             <span className="dock__tooltip" role="tooltip">
-              {item.label}
+              {item.minimized ? `${item.label} (Minimized)` : item.label}
             </span>
-            {item.running && <span className="dock__running" aria-hidden="true" />}
+            {item.running && (
+              <span
+                className={`dock__running${item.minimized ? " is-minimized" : ""}`}
+                aria-hidden="true"
+              />
+            )}
           </button>
         ))}
 
@@ -114,11 +153,11 @@ export function Dock() {
 
         <button
           type="button"
-          className={`dock__item${bouncing === "trash" ? " is-bouncing" : ""}`}
+          className={`dock__item${animClassFor(anim, "trash")}`}
           aria-label="Recycle Bin"
           title=""
           onClick={() => {
-            triggerBounce("trash");
+            triggerAnim("trash", "bounce");
             launchDockApp("trash");
           }}
         >
@@ -139,11 +178,11 @@ export function Dock() {
         <button
           key={app.id}
           type="button"
-          className={`dock__item${bouncing === app.id ? " is-bouncing" : ""}`}
+          className={`dock__item${animClassFor(anim, app.id)}`}
           aria-label={app.label}
           title=""
           onClick={() => {
-            triggerBounce(app.id);
+            triggerAnim(app.id, "bounce");
             launchDockApp(app.id);
           }}
         >
