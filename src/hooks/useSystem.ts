@@ -13,6 +13,26 @@ interface RawNetworkStats {
   total_bytes: number;
 }
 
+export interface TaskbarItem {
+  id: string;
+  label: string;
+  target: string;
+  iconDataUrl: string | null;
+  running: boolean;
+  pinned: boolean;
+  hwnd: number | null;
+}
+
+interface RawTaskbarItem {
+  id: string;
+  label: string;
+  target: string;
+  icon_data_url: string | null;
+  running: boolean;
+  pinned: boolean;
+  hwnd: number | null;
+}
+
 /** Values shown in the browser design preview (matching the reference). */
 const PREVIEW_STATS: NetworkStats = {
   downBps: 15.9 * 1024,
@@ -115,6 +135,53 @@ export function useRunningDockApps(): ReadonlySet<string> {
   }, []);
 
   return running;
+}
+
+export function useTaskbarItems(): TaskbarItem[] | null {
+  const [items, setItems] = useState<TaskbarItem[] | null>(null);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+
+    let cancelled = false;
+
+    const tick = async () => {
+      try {
+        const raw = await invoke<RawTaskbarItem[]>("taskbar_items");
+        if (!cancelled) {
+          setItems(
+            raw.map((item) => ({
+              id: item.id,
+              label: item.label,
+              target: item.target,
+              iconDataUrl: item.icon_data_url,
+              running: item.running,
+              pinned: item.pinned,
+              hwnd: item.hwnd,
+            })),
+          );
+        }
+      } catch {
+        // Keep the last known list if the poll fails.
+      }
+    };
+
+    void tick();
+    const id = window.setInterval(tick, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, []);
+
+  return items;
+}
+
+export function activateTaskbarItem(target: string, hwnd: number | null): void {
+  if (!isTauri()) return;
+  void invoke("activate_taskbar_item", { target, hwnd }).catch((error) => {
+    console.warn(`Pavilion: could not activate "${target}"`, error);
+  });
 }
 
 /** Launch the real Windows app / system action behind a dock item. */
