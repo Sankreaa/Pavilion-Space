@@ -166,14 +166,12 @@ fn start_system_monitor(app: tauri::AppHandle) {
         let mut last_taskbar_fp: Option<u64> = None;
 
         while MONITOR_RUNNING.load(Ordering::Relaxed) {
-            // Active window check every 250ms — emit only on change
             let title = read_active_window_title();
             if title != last_title {
                 let _ = app.emit("pavilion://active-window", &title);
                 last_title = title;
             }
 
-            // Network + Taskbar check every 1000ms (4 x 250ms)
             if tick % 4 == 0 {
                 let net_state = app.state::<Mutex<NetworkState>>();
                 let stats = sample_network_stats(&net_state);
@@ -205,6 +203,11 @@ fn active_window() -> String {
 }
 
 #[tauri::command]
+fn dock_visible() -> bool {
+    shell::is_dock_visible()
+}
+
+#[tauri::command]
 fn taskbar_items() -> Vec<taskbar::TaskbarItem> {
     let items = taskbar::list_taskbar_items();
     sync_dock_pill_width(items.len());
@@ -216,7 +219,6 @@ fn activate_taskbar_item(target: String, hwnd: Option<isize>) -> Result<(), Stri
     taskbar::activate_item(&target, hwnd)
 }
 
-/// Kept lightweight for backwards compatibility; dynamic taskbar uses `taskbar_items`.
 #[tauri::command]
 fn running_apps() -> Vec<String> {
     Vec::new()
@@ -275,13 +277,18 @@ fn create_overlay_windows(app: &tauri::App) -> tauri::Result<()> {
     MONITOR_SCALE_MILLI.store((scale * 1000.0).round() as i32, Ordering::Relaxed);
 
     let replace_taskbar = shell::should_replace_taskbar();
+    let autohide_dock = shell::should_autohide_dock();
     let screen_w = phys_w as f64 / scale;
     let dock_window_w = (screen_w - 32.0).clamp(600.0, 1600.0);
 
     let top_phys_h = ((TOPBAR_HEIGHT * scale).round() as i32).max(1);
     let dock_phys_w = ((dock_window_w * scale).round() as i32).max(1);
     let dock_phys_h = ((DOCK_WINDOW_HEIGHT * scale).round() as i32).max(1);
-    let dock_reserved_phys = ((DOCK_RESERVED_HEIGHT * scale).round() as i32).max(1);
+    let dock_reserved_phys = if autohide_dock {
+        0
+    } else {
+        ((DOCK_RESERVED_HEIGHT * scale).round() as i32).max(1)
+    };
 
     let work_bottom_phys = if replace_taskbar {
         phys_h
@@ -348,7 +355,15 @@ fn create_overlay_windows(app: &tauri::App) -> tauri::Result<()> {
         let pill_right = pill_left + initial_w;
         let pill_bottom = dock_y_phys + dock_phys_h - margin_phys;
         let pill_top = pill_bottom - pill_h_phys;
-        shell::start_dock_clickthrough(dock.clone(), pill_left, pill_top, pill_right, pill_bottom);
+        shell::start_dock_clickthrough(
+            dock.clone(),
+            pill_left,
+            pill_top,
+            pill_right,
+            pill_bottom,
+            work_bottom_phys,
+            autohide_dock,
+        );
     }
 
     start_system_monitor(app.handle().clone());
@@ -367,6 +382,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             network_stats,
             active_window,
+            dock_visible,
             taskbar_items,
             activate_taskbar_item,
             running_apps,
