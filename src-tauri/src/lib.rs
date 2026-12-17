@@ -1,4 +1,5 @@
 mod shell;
+mod system_status;
 mod taskbar;
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -164,6 +165,7 @@ fn start_system_monitor(app: tauri::AppHandle) {
         let mut tick: u64 = 0;
         let mut last_title = String::new();
         let mut last_taskbar_fp: Option<u64> = None;
+        let mut last_status: Option<system_status::SystemStatus> = None;
 
         while MONITOR_RUNNING.load(Ordering::Relaxed) {
             let title = read_active_window_title();
@@ -176,6 +178,12 @@ fn start_system_monitor(app: tauri::AppHandle) {
                 let net_state = app.state::<Mutex<NetworkState>>();
                 let stats = sample_network_stats(&net_state);
                 let _ = app.emit("pavilion://network", stats);
+
+                let status = system_status::read_system_status();
+                if last_status != Some(status) {
+                    let _ = app.emit("pavilion://system-status", status);
+                    last_status = Some(status);
+                }
 
                 let items = taskbar::list_taskbar_items();
                 let fp = taskbar::compute_fingerprint(&items);
@@ -205,6 +213,18 @@ fn active_window() -> String {
 #[tauri::command]
 fn dock_visible() -> bool {
     shell::is_dock_visible()
+}
+
+#[tauri::command]
+fn get_system_status() -> system_status::SystemStatus {
+    system_status::read_system_status()
+}
+
+#[tauri::command]
+fn toggle_mute(app: tauri::AppHandle) -> Result<system_status::SystemStatus, String> {
+    let updated = system_status::toggle_mute()?;
+    let _ = app.emit("pavilion://system-status", updated);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -383,6 +403,8 @@ pub fn run() {
             network_stats,
             active_window,
             dock_visible,
+            get_system_status,
+            toggle_mute,
             taskbar_items,
             activate_taskbar_item,
             running_apps,
