@@ -12,11 +12,18 @@ use base64::Engine;
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use serde::Serialize;
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::SIZE;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::UI::Shell::{
+    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, RGBQUAD,
 };
+use windows_sys::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -24,11 +31,13 @@ use windows_sys::Win32::UI::Shell::{
     SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, EnumWindows, GetIconInfo, GetWindow, GetWindowLongW, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GW_OWNER, ICONINFO, SW_RESTORE, SW_SHOWNORMAL,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    DestroyIcon, EnumChildWindows, EnumWindows, GetIconInfo, GetWindow, GetWindowLongW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GW_OWNER, ICONINFO, SW_RESTORE,
+    SW_SHOWNORMAL, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
+
+const APPS_FOLDER_PREFIX: &str = "shell:AppsFolder\\";
 
 #[derive(Serialize, Clone)]
 pub struct TaskbarItem {
@@ -45,7 +54,6 @@ struct RunningWindow {
     hwnd: isize,
     title: String,
     exe_path: String,
-    exe_stem: String,
     norm_exe: String,
     norm_title: String,
 }
@@ -84,23 +92,106 @@ pub fn compute_fingerprint(items: &[TaskbarItem]) -> u64 {
     hasher.finish()
 }
 
-fn extract_icon_data_url(path: &str) -> Option<String> {
-    let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(32)));
-    if let Ok(guard) = cache.lock() {
-        if let Some(cached) = guard.get(path) {
-            return cached.clone();
+fn hbitmap_to_png_data_url(hbm: *mut core::ffi::c_void) -> Option<String> {
+    if hbm.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut bm: BITMAP = zeroed();
+        let got = GetObjectW(
+            hbm,
+            size_of::<BITMAP>() as i32,
+            &mut bm as *mut BITMAP as *mut core::ffi::c_void,
+        );
+        if got <= 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+            return None;
+        }
+
+        let w = bm.bmWidth as u32;
+        let h = bm.bmHeight as u32;
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: bm.bmWidth,
+                biHeight: -bm.bmHeight,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [RGBQUAD {
+                rgbBlue: 0,
+                rgbGreen: 0,
+                rgbRed: 0,
+                rgbReserved: 0,
+            }],
+        };
+
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let hdc = CreateCompatibleDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            return None;
+        }
+        let lines = GetDIBits(
+            hdc,
+            hbm,
+            0,
+            h,
+            pixels.as_mut_ptr() as *mut core::ffi::c_void,
+            &mut bi,
+            DIB_RGB_COLORS,
+        );
+        DeleteDC(hdc);
+        if lines <= 0 {
+            return None;
+        }
+
+        let mut any_alpha = false;
+        for px in pixels.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            if px[3] != 0 {
+                any_alpha = true;
+            }
+        }
+        if !any_alpha {
+            for px in pixels.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        }
+
+        let mut png_bytes = Vec::with_capacity(2048);
+        if PngEncoder::new(&mut png_bytes)
+            .write_image(&pixels, w, h, ExtendedColorType::Rgba8)
+            .is_ok()
+        {
+            Some(format!("data:image/png;base64,{}", BASE64.encode(&png_bytes)))
+        } else {
+            None
         }
     }
-
-    let extracted = extract_icon_uncached(path);
-
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(path.to_string(), extracted.clone());
-    }
-    extracted
 }
 
-fn extract_icon_uncached(path: &str) -> Option<String> {
+/// High-resolution icon extraction supporting both UWP (`shell:AppsFolder\...`) and Win32 files.
+fn extract_icon_via_shell_factory(path: &str) -> Option<String> {
+    let wide_path = wide(path);
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(PCWSTR(wide_path.as_ptr()), None).ok()?;
+        let hbm = factory
+            .GetImage(SIZE { cx: 64, cy: 64 }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
+            .ok()?;
+        let data_url = hbitmap_to_png_data_url(hbm.0);
+        DeleteObject(hbm.0);
+        data_url
+    }
+}
+
+fn extract_icon_via_shgetfileinfo(path: &str) -> Option<String> {
     let wide_path = wide(path);
     unsafe {
         let mut shfi: SHFILEINFOW = zeroed();
@@ -121,88 +212,7 @@ fn extract_icon_uncached(path: &str) -> Option<String> {
             return None;
         }
 
-        let png_url = if !icon_info.hbmColor.is_null() {
-            let mut bm: BITMAP = zeroed();
-            let got = GetObjectW(
-                icon_info.hbmColor as _,
-                size_of::<BITMAP>() as i32,
-                &mut bm as *mut BITMAP as *mut core::ffi::c_void,
-            );
-            if got > 0 && bm.bmWidth > 0 && bm.bmHeight > 0 {
-                let w = bm.bmWidth as u32;
-                let h = bm.bmHeight as u32;
-                let mut bi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: bm.bmWidth,
-                        biHeight: -bm.bmHeight,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB,
-                        biSizeImage: 0,
-                        biXPelsPerMeter: 0,
-                        biYPelsPerMeter: 0,
-                        biClrUsed: 0,
-                        biClrImportant: 0,
-                    },
-                    bmiColors: [RGBQUAD {
-                        rgbBlue: 0,
-                        rgbGreen: 0,
-                        rgbRed: 0,
-                        rgbReserved: 0,
-                    }],
-                };
-
-                let mut pixels = vec![0u8; (w * h * 4) as usize];
-                let hdc = CreateCompatibleDC(std::ptr::null_mut());
-                let lines = if !hdc.is_null() {
-                    let copied = GetDIBits(
-                        hdc,
-                        icon_info.hbmColor,
-                        0,
-                        h,
-                        pixels.as_mut_ptr() as *mut core::ffi::c_void,
-                        &mut bi,
-                        DIB_RGB_COLORS,
-                    );
-                    DeleteDC(hdc);
-                    copied
-                } else {
-                    0
-                };
-
-                if lines > 0 {
-                    let mut any_alpha = false;
-                    for px in pixels.chunks_exact_mut(4) {
-                        px.swap(0, 2);
-                        if px[3] != 0 {
-                            any_alpha = true;
-                        }
-                    }
-                    if !any_alpha {
-                        for px in pixels.chunks_exact_mut(4) {
-                            px[3] = 255;
-                        }
-                    }
-
-                    let mut png_bytes = Vec::with_capacity(2048);
-                    if PngEncoder::new(&mut png_bytes)
-                        .write_image(&pixels, w, h, ExtendedColorType::Rgba8)
-                        .is_ok()
-                    {
-                        Some(format!("data:image/png;base64,{}", BASE64.encode(&png_bytes)))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let data_url = hbitmap_to_png_data_url(icon_info.hbmColor as _);
 
         if !icon_info.hbmColor.is_null() {
             DeleteObject(icon_info.hbmColor as _);
@@ -212,8 +222,31 @@ fn extract_icon_uncached(path: &str) -> Option<String> {
         }
         DestroyIcon(shfi.hIcon);
 
-        png_url
+        data_url
     }
+}
+
+fn extract_icon_data_url(path: &str) -> Option<String> {
+    let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(32)));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(path) {
+            return cached.clone();
+        }
+    }
+
+    let extracted = extract_icon_via_shell_factory(path)
+        .or_else(|| {
+            if path.starts_with(APPS_FOLDER_PREFIX) {
+                None
+            } else {
+                extract_icon_via_shgetfileinfo(path)
+            }
+        });
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(path.to_string(), extracted.clone());
+    }
+    extracted
 }
 
 fn pinned_shortcuts() -> Vec<PathBuf> {
@@ -262,6 +295,56 @@ fn process_exe_path(pid: u32) -> Option<String> {
     }
 }
 
+fn process_aumid(pid: u32) -> Option<String> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 256];
+        let mut len = buf.len() as u32;
+        let status = GetApplicationUserModelId(handle, &mut len, buf.as_mut_ptr());
+        CloseHandle(handle);
+        if status != ERROR_SUCCESS || len <= 1 {
+            return None;
+        }
+        // `len` includes the trailing NUL terminator.
+        Some(String::from_utf16_lossy(&buf[..(len as usize - 1)]))
+    }
+}
+
+/// Resolves the real UWP/Store app AUMID hosted inside an `ApplicationFrameHost.exe` window.
+fn resolve_uwp_aumid(frame_hwnd: HWND, host_pid: u32) -> Option<String> {
+    struct Probe {
+        host_pid: u32,
+        child_pid: Option<u32>,
+    }
+
+    unsafe extern "system" fn find_child(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let probe = &mut *(lparam as *mut Probe);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0 && pid != probe.host_pid {
+            probe.child_pid = Some(pid);
+            return 0;
+        }
+        1
+    }
+
+    let mut probe = Probe {
+        host_pid,
+        child_pid: None,
+    };
+    unsafe {
+        EnumChildWindows(
+            frame_hwnd,
+            Some(find_child),
+            &mut probe as *mut Probe as LPARAM,
+        );
+    }
+    probe.child_pid.and_then(process_aumid)
+}
+
 fn running_windows() -> Vec<RunningWindow> {
     unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> i32 {
         if IsWindowVisible(hwnd) == 0 {
@@ -305,30 +388,36 @@ fn running_windows() -> Vec<RunningWindow> {
             return 1;
         }
 
-        let Some(exe_path) = process_exe_path(pid) else {
+        let Some(raw_exe_path) = process_exe_path(pid) else {
             return 1;
         };
-        let exe_stem = Path::new(&exe_path)
+        let raw_stem = Path::new(&raw_exe_path)
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("App")
-            .to_string();
+            .unwrap_or("App");
 
-        if exe_stem.eq_ignore_ascii_case("textinputhost")
-            || exe_stem.eq_ignore_ascii_case("applicationframehost")
-            || exe_stem.eq_ignore_ascii_case("shellexperiencehost")
+        if raw_stem.eq_ignore_ascii_case("textinputhost")
+            || raw_stem.eq_ignore_ascii_case("shellexperiencehost")
         {
             return 1;
         }
 
-        let norm_exe = normalize_key(&exe_stem);
+        let (exe_path, norm_exe) = if raw_stem.eq_ignore_ascii_case("applicationframehost") {
+            let Some(aumid) = resolve_uwp_aumid(hwnd, pid) else {
+                return 1;
+            };
+            let norm = normalize_key(&aumid);
+            (format!("{APPS_FOLDER_PREFIX}{aumid}"), norm)
+        } else {
+            (raw_exe_path.clone(), normalize_key(raw_stem))
+        };
+
         let norm_title = normalize_key(&title);
         let list = &mut *(lparam as *mut Vec<RunningWindow>);
         list.push(RunningWindow {
             hwnd: hwnd as isize,
             title,
             exe_path,
-            exe_stem,
             norm_exe,
             norm_title,
         });
@@ -342,7 +431,7 @@ fn running_windows() -> Vec<RunningWindow> {
     list
 }
 
-/// Menggabungkan aplikasi pinned di Taskbar Windows + aplikasi yang sedang berjalan.
+/// Menggabungkan aplikasi pinned di Taskbar Windows + aplikasi yang sedang berjalan (Win32 & UWP).
 pub fn list_taskbar_items() -> Vec<TaskbarItem> {
     let windows = running_windows();
     let pinned = pinned_shortcuts();
@@ -360,7 +449,8 @@ pub fn list_taskbar_items() -> Vec<TaskbarItem> {
         let matched = windows.iter().find(|w| {
             (!w.norm_exe.is_empty()
                 && (norm_label.contains(&w.norm_exe) || w.norm_exe.contains(&norm_label)))
-                || (!w.norm_title.is_empty() && w.norm_title.contains(&norm_label))
+                || (!w.norm_title.is_empty()
+                    && (w.norm_title.contains(&norm_label) || norm_label.contains(&w.norm_title)))
         });
 
         let (running, hwnd) = match matched {
@@ -382,7 +472,7 @@ pub fn list_taskbar_items() -> Vec<TaskbarItem> {
         });
     }
 
-    // 2. Running apps not already covered by pinned items
+    // 2. Running apps (Win32 & UWP) not already covered by pinned items
     let mut seen_running: HashSet<String> = HashSet::with_capacity(windows.len());
     for win in windows {
         let exe_key = win.exe_path.to_ascii_lowercase();
@@ -403,7 +493,7 @@ pub fn list_taskbar_items() -> Vec<TaskbarItem> {
     items
 }
 
-/// Fokuskan jendela jika aplikasi sedang berjalan, atau buka shortcut/exe-nya.
+/// Fokuskan jendela jika aplikasi sedang berjalan, atau buka shortcut/exe/UWP-nya.
 pub fn activate_item(target: &str, hwnd: Option<isize>) -> Result<(), String> {
     if let Some(raw_hwnd) = hwnd {
         let handle = raw_hwnd as HWND;
@@ -418,17 +508,32 @@ pub fn activate_item(target: &str, hwnd: Option<isize>) -> Result<(), String> {
         }
     }
 
-    let file = wide(target);
     let verb = wide("open");
-    let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        )
+    let result = if target.starts_with(APPS_FOLDER_PREFIX) {
+        let explorer = wide("explorer.exe");
+        let args = wide(target);
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                explorer.as_ptr(),
+                args.as_ptr(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        }
+    } else {
+        let file = wide(target);
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        }
     };
 
     if result as isize > 32 {
