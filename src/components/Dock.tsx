@@ -16,6 +16,7 @@ import {
 import {
   activateTaskbarItem,
   launchDockApp,
+  useDockVisible,
   useRunningDockApps,
   useTaskbarItems,
 } from "../hooks/useSystem";
@@ -44,6 +45,7 @@ const PREVIEW_DOCK_APPS: StaticDockApp[] = [
 export function Dock() {
   const [bouncing, setBouncing] = useState<string | null>(null);
   const timer = useRef<number | null>(null);
+  const visible = useDockVisible();
   const taskbarItems = useTaskbarItems();
   const runningStatic = useRunningDockApps();
 
@@ -53,9 +55,11 @@ export function Dock() {
     timer.current = window.setTimeout(() => setBouncing(null), 340);
   };
 
+  const dockClass = `dock${visible ? "" : " is-hidden"}`;
+
   if (taskbarItems && taskbarItems.length > 0) {
     return (
-      <nav className="dock" aria-label="Dock">
+      <nav className={dockClass} aria-label="Dock" aria-hidden={!visible}>
         {taskbarItems.map((item) => (
           <button
             key={item.id}
@@ -97,7 +101,7 @@ export function Dock() {
   }
 
   return (
-    <nav className="dock" aria-label="Dock">
+    <nav className={dockClass} aria-label="Dock" aria-hidden={!visible}>
       {PREVIEW_DOCK_APPS.map((app) => (
         <button
           key={app.id}
