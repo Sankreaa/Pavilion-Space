@@ -39,6 +39,12 @@ button {
 /* Top bar                                                             */
 /* ------------------------------------------------------------------ */
 
+.topbar-shell {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
 .topbar {
   display: flex;
   align-items: center;
@@ -94,25 +100,27 @@ button {
 .topbar__menus {
   display: flex;
   align-items: center;
-  gap: 15px;
+  gap: 8px;
   margin-left: 3px;
   min-width: 0;
 }
 
 .topbar__menu {
-  padding: 2px 1px;
+  padding: 4px 7px;
   border: 0;
+  border-radius: 5px;
   background: transparent;
   color: var(--bar-fg);
   font-size: var(--bar-font-size);
   font-weight: 600;
   letter-spacing: -0.1px;
-  cursor: default;
-  transition: opacity 0.12s ease;
+  cursor: pointer;
+  transition: background 0.12s ease;
 }
 
-.topbar__menu:hover {
-  opacity: 0.7;
+.topbar__menu:hover,
+.topbar__menu.is-active {
+  background: rgba(255, 255, 255, 0.16);
 }
 
 .topbar__center {
@@ -122,8 +130,31 @@ button {
 .topbar__right {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 11px;
   font-variant-numeric: tabular-nums;
+}
+
+.topbar__icon-btn,
+.topbar__stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.topbar__icon-btn {
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.topbar__icon-btn:hover,
+.topbar__icon-btn.is-active {
+  background: rgba(255, 255, 255, 0.16);
 }
 
 .topbar__rec {
@@ -159,9 +190,163 @@ button {
   font-weight: 600;
 }
 
+/* Top bar dropdowns & popovers */
+
+.topbar-backdrop {
+  position: fixed;
+  inset: var(--bar-height) 0 0 0;
+  z-index: 50;
+}
+
+.topbar-popover {
+  position: absolute;
+  top: 6px;
+  min-width: 185px;
+  padding: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 10px;
+  background: rgba(22, 24, 30, 0.94);
+  backdrop-filter: blur(18px);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.5);
+  color: #f4f6fa;
+  font-size: 12px;
+}
+
+.topbar-popover__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.topbar-popover__item:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.topbar-popover__item.is-danger {
+  color: #ff6b72;
+}
+
+.topbar-popover__sep {
+  height: 1px;
+  margin: 5px 4px;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.topbar-popover__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 6px 8px;
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.topbar-popover__meta {
+  padding: 2px 6px 6px;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.topbar-popover__slider-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 4px 6px;
+}
+
+.topbar-popover__mini-btn {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+  cursor: pointer;
+}
+
+.topbar-popover__mini-btn:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.topbar-slider {
+  flex: 1;
+  accent-color: #ffffff;
+  cursor: pointer;
+}
+
 /* ------------------------------------------------------------------ */
 /* Dock                                                                */
 /* ------------------------------------------------------------------ */
+
+.dock-container {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.dock-context {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  background: rgba(20, 22, 28, 0.94);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  font-size: 11.5px;
+}
+
+.dock-context__title {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.78);
+  padding-right: 4px;
+}
+
+.dock-context__btn {
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.dock-context__btn:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.dock-context__btn.is-danger {
+  background: rgba(255, 84, 96, 0.22);
+  color: #ff7a82;
+}
+
+.dock-context__btn.is-danger:hover {
+  background: rgba(255, 84, 96, 0.36);
+}
 
 .dock {
   display: flex;
