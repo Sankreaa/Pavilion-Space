@@ -24,6 +24,7 @@ const DOCK_ICON_SIZE: f64 = 40.0;
 const DOCK_GAP: f64 = 6.0;
 const DOCK_PADDING_X: f64 = 8.0;
 const DOCK_BORDER: f64 = 1.0;
+const DOCK_DIVIDER_EXTRA: f64 = 16.0;
 const DOCK_RESERVED_HEIGHT: f64 = DOCK_PILL_HEIGHT + DOCK_BOTTOM_MARGIN;
 
 const MONITOR_TICK: Duration = Duration::from_millis(250);
@@ -34,8 +35,12 @@ static MONITOR_RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn pill_width_logical(item_count: usize) -> f64 {
-    let count = item_count.max(1) as f64;
-    DOCK_BORDER * 2.0 + DOCK_PADDING_X * 2.0 + DOCK_ICON_SIZE * count + DOCK_GAP * (count - 1.0)
+    let count = (item_count + 1).max(1) as f64; // +1 untuk Recycle Bin di pojok kanan
+    DOCK_BORDER * 2.0
+        + DOCK_PADDING_X * 2.0
+        + DOCK_ICON_SIZE * count
+        + DOCK_GAP * (count - 1.0)
+        + DOCK_DIVIDER_EXTRA
 }
 
 fn sync_dock_pill_width(item_count: usize) {
