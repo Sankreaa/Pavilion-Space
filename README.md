@@ -97,4 +97,4 @@ Requirements for the Tauri app: Rust (MSVC toolchain), Visual Studio C++ Build T
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+AGPL-3.0 — see [LICENSE](LICENSE).
