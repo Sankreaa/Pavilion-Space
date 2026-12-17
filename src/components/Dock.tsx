@@ -13,16 +13,20 @@ import {
   TerminalIcon,
   TrashIcon,
 } from "./DockIcons";
-import { launchDockApp, useRunningDockApps } from "../hooks/useSystem";
+import {
+  activateTaskbarItem,
+  launchDockApp,
+  useRunningDockApps,
+  useTaskbarItems,
+} from "../hooks/useSystem";
 
-interface DockApp {
+interface StaticDockApp {
   id: string;
   label: string;
   icon: ReactNode;
 }
 
-/** Order matches the reference dock. */
-const DOCK_APPS: DockApp[] = [
+const PREVIEW_DOCK_APPS: StaticDockApp[] = [
   { id: "browser", label: "Browser", icon: <BrowserIcon /> },
   { id: "calendar", label: "Calendar", icon: <CalendarIcon /> },
   { id: "files", label: "Files", icon: <FolderIcon /> },
@@ -40,31 +44,77 @@ const DOCK_APPS: DockApp[] = [
 export function Dock() {
   const [bouncing, setBouncing] = useState<string | null>(null);
   const timer = useRef<number | null>(null);
-  const running = useRunningDockApps();
+  const taskbarItems = useTaskbarItems();
+  const runningStatic = useRunningDockApps();
 
-  const handleClick = (id: string) => {
+  const triggerBounce = (id: string) => {
     if (timer.current !== null) window.clearTimeout(timer.current);
     setBouncing(id);
     timer.current = window.setTimeout(() => setBouncing(null), 340);
-    launchDockApp(id);
   };
+
+  if (taskbarItems && taskbarItems.length > 0) {
+    return (
+      <nav className="dock" aria-label="Dock">
+        {taskbarItems.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            className={`dock__item${bouncing === item.id ? " is-bouncing" : ""}`}
+            aria-label={item.label}
+            title=""
+            onClick={() => {
+              triggerBounce(item.id);
+              activateTaskbarItem(item.target, item.hwnd);
+            }}
+          >
+            <span className="dock__icon">
+              {item.iconDataUrl ? (
+                <img
+                  src={item.iconDataUrl}
+                  alt=""
+                  draggable={false}
+                  style={{
+                    width: 34,
+                    height: 34,
+                    objectFit: "contain",
+                    borderRadius: 8,
+                    display: "block",
+                  }}
+                />
+              ) : (
+                <PavilionIcon />
+              )}
+            </span>
+            <span className="dock__tooltip" role="tooltip">
+              {item.label}
+            </span>
+            {item.running && <span className="dock__running" aria-hidden="true" />}
+          </button>
+        ))}
+      </nav>
+    );
+  }
 
   return (
     <nav className="dock" aria-label="Dock">
-      {DOCK_APPS.map((app) => (
+      {PREVIEW_DOCK_APPS.map((app) => (
         <button
           key={app.id}
           type="button"
           className={`dock__item${bouncing === app.id ? " is-bouncing" : ""}`}
           aria-label={app.label}
           title=""
-          onClick={() => handleClick(app.id)}
+          onClick={() => {
+            triggerBounce(app.id);
+            launchDockApp(app.id);
+          }}
         >
           <span className="dock__icon">{app.icon}</span>
           <span className="dock__tooltip" role="tooltip">
             {app.label}
           </span>
-          {running.has(app.id) && <span className="dock__running" aria-hidden="true" />}
+          {runningStatic.has(app.id) && <span className="dock__running" aria-hidden="true" />}
         </button>
       ))}
     </nav>
