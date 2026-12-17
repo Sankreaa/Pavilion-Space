@@ -133,6 +133,41 @@ export function useActiveWindowTitle(): string {
   return title;
 }
 
+/** Auto-hide visibility state for the dock (always visible in browser preview). */
+export function useDockVisible(): boolean {
+  const [visible, setVisible] = useState<boolean>(() => !isTauri());
+
+  useEffect(() => {
+    if (!isTauri()) return;
+
+    let cancelled = false;
+    let unlisten: UnlistenFn | null = null;
+
+    void invoke<boolean>("dock_visible")
+      .then((next) => {
+        if (!cancelled) setVisible(next);
+      })
+      .catch(() => {});
+
+    void listen<boolean>("pavilion://dock-visibility", (event) => {
+      if (!cancelled) setVisible(event.payload);
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  return visible;
+}
+
 /** Static preview fallback; no polling in Tauri mode because `useTaskbarItems` handles running state. */
 export function useRunningDockApps(): ReadonlySet<string> {
   return isTauri() ? EMPTY_RUNNING : PREVIEW_RUNNING;
