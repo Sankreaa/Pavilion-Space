@@ -703,6 +703,10 @@ pub fn launch_dock_app(id: &str) -> Result<(), String> {
                 )
         }
         "wifi-settings" => shell_open("ms-settings:network-wifi", None),
+        "bluetooth-settings" => shell_open("ms-settings:bluetooth", None),
+        "display-settings" => shell_open("ms-settings:display", None),
+        "sound-settings" => shell_open("ms-settings:sound", None),
+        "lock" => shell_open("rundll32.exe", Some("user32.dll,LockWorkStation")),
         "taskmgr" => shell_open("taskmgr.exe", None),
         "chat" => {
             shell_open("whatsapp:", None)
