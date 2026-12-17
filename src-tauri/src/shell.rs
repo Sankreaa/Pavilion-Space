@@ -414,6 +414,12 @@ pub fn start_dock_clickthrough(
     });
 }
 
+/// Perbarui batas horizontal pill dock (physical px) saat jumlah ikon berubah.
+pub fn update_dock_pill_bounds(pill_left: i32, pill_right: i32) {
+    PILL_LEFT.store(pill_left, Ordering::Relaxed);
+    PILL_RIGHT.store(pill_right, Ordering::Relaxed);
+}
+
 /// Called when the app exits normally: give the work area and taskbar back.
 pub fn shutdown() {
     CLICKTHROUGH_RUNNING.store(false, Ordering::SeqCst);
