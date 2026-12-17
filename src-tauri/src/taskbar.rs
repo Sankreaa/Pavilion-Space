@@ -1,5 +1,7 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::hash::{Hash, Hasher};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -44,23 +46,46 @@ struct RunningWindow {
     title: String,
     exe_path: String,
     exe_stem: String,
+    norm_exe: String,
+    norm_title: String,
 }
 
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
 
+#[inline]
 fn wide(text: &str) -> Vec<u16> {
     OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect()
 }
 
+#[inline]
 fn normalize_key(text: &str) -> String {
-    text.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(|c| c.to_lowercase())
-        .collect()
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_alphanumeric() {
+            for lower in c.to_lowercase() {
+                out.push(lower);
+            }
+        }
+    }
+    out
+}
+
+/// Lightweight fingerprint to skip redundant IPC serialization when nothing changed.
+pub fn compute_fingerprint(items: &[TaskbarItem]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    items.len().hash(&mut hasher);
+    for item in items {
+        item.id.hash(&mut hasher);
+        item.label.hash(&mut hasher);
+        item.running.hash(&mut hasher);
+        item.pinned.hash(&mut hasher);
+        item.hwnd.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 fn extract_icon_data_url(path: &str) -> Option<String> {
-    let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(32)));
     if let Ok(guard) = cache.lock() {
         if let Some(cached) = guard.get(path) {
             return cached.clone();
@@ -110,7 +135,7 @@ fn extract_icon_uncached(path: &str) -> Option<String> {
                     bmiHeader: BITMAPINFOHEADER {
                         biSize: size_of::<BITMAPINFOHEADER>() as u32,
                         biWidth: bm.bmWidth,
-                        biHeight: -bm.bmHeight, // top-down
+                        biHeight: -bm.bmHeight,
                         biPlanes: 1,
                         biBitCount: 32,
                         biCompression: BI_RGB,
@@ -147,18 +172,20 @@ fn extract_icon_uncached(path: &str) -> Option<String> {
                 };
 
                 if lines > 0 {
-                    // Convert BGRA -> RGBA
+                    let mut any_alpha = false;
                     for px in pixels.chunks_exact_mut(4) {
                         px.swap(0, 2);
+                        if px[3] != 0 {
+                            any_alpha = true;
+                        }
                     }
-                    // Fallback if legacy icon has all-zero alpha channel
-                    if pixels.chunks_exact(4).all(|px| px[3] == 0) {
+                    if !any_alpha {
                         for px in pixels.chunks_exact_mut(4) {
                             px[3] = 255;
                         }
                     }
 
-                    let mut png_bytes = Vec::new();
+                    let mut png_bytes = Vec::with_capacity(2048);
                     if PngEncoder::new(&mut png_bytes)
                         .write_image(&pixels, w, h, ExtendedColorType::Rgba8)
                         .is_ok()
@@ -224,7 +251,7 @@ fn process_exe_path(pid: u32) -> Option<String> {
         if handle.is_null() {
             return None;
         }
-        let mut buf = vec![0u16; 1024];
+        let mut buf = [0u16; 512];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
         CloseHandle(handle);
@@ -261,10 +288,13 @@ fn running_windows() -> Vec<RunningWindow> {
             .trim()
             .to_string();
         if title.is_empty()
-            || title == "Program Manager"
-            || title == "Windows Input Experience"
-            || title == "Pavilion Top Bar"
-            || title == "Pavilion Dock"
+            || matches!(
+                title.as_str(),
+                "Program Manager"
+                    | "Windows Input Experience"
+                    | "Pavilion Top Bar"
+                    | "Pavilion Dock"
+            )
         {
             return 1;
         }
@@ -284,26 +314,28 @@ fn running_windows() -> Vec<RunningWindow> {
             .unwrap_or("App")
             .to_string();
 
-        // Skip internal Windows host processes
-        let stem_lower = exe_stem.to_ascii_lowercase();
-        if matches!(
-            stem_lower.as_str(),
-            "textinputhost" | "applicationframehost" | "shellexperiencehost"
-        ) {
+        if exe_stem.eq_ignore_ascii_case("textinputhost")
+            || exe_stem.eq_ignore_ascii_case("applicationframehost")
+            || exe_stem.eq_ignore_ascii_case("shellexperiencehost")
+        {
             return 1;
         }
 
+        let norm_exe = normalize_key(&exe_stem);
+        let norm_title = normalize_key(&title);
         let list = &mut *(lparam as *mut Vec<RunningWindow>);
         list.push(RunningWindow {
             hwnd: hwnd as isize,
             title,
             exe_path,
             exe_stem,
+            norm_exe,
+            norm_title,
         });
         1
     }
 
-    let mut list = Vec::new();
+    let mut list = Vec::with_capacity(16);
     unsafe {
         EnumWindows(Some(collect), &mut list as *mut Vec<RunningWindow> as LPARAM);
     }
@@ -313,11 +345,12 @@ fn running_windows() -> Vec<RunningWindow> {
 /// Menggabungkan aplikasi pinned di Taskbar Windows + aplikasi yang sedang berjalan.
 pub fn list_taskbar_items() -> Vec<TaskbarItem> {
     let windows = running_windows();
-    let mut matched_exes: HashSet<String> = HashSet::new();
-    let mut items: Vec<TaskbarItem> = Vec::new();
+    let pinned = pinned_shortcuts();
+    let mut matched_exes: HashSet<String> = HashSet::with_capacity(windows.len());
+    let mut items: Vec<TaskbarItem> = Vec::with_capacity(pinned.len() + windows.len());
 
     // 1. Pinned apps from Windows Taskbar
-    for lnk in pinned_shortcuts() {
+    for lnk in pinned {
         let Some(label) = lnk.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
@@ -325,11 +358,9 @@ pub fn list_taskbar_items() -> Vec<TaskbarItem> {
         let norm_label = normalize_key(label);
 
         let matched = windows.iter().find(|w| {
-            let norm_exe = normalize_key(&w.exe_stem);
-            let norm_title = normalize_key(&w.title);
-            (!norm_exe.is_empty()
-                && (norm_label.contains(&norm_exe) || norm_exe.contains(&norm_label)))
-                || (!norm_title.is_empty() && norm_title.contains(&norm_label))
+            (!w.norm_exe.is_empty()
+                && (norm_label.contains(&w.norm_exe) || w.norm_exe.contains(&norm_label)))
+                || (!w.norm_title.is_empty() && w.norm_title.contains(&norm_label))
         });
 
         let (running, hwnd) = match matched {
@@ -352,15 +383,15 @@ pub fn list_taskbar_items() -> Vec<TaskbarItem> {
     }
 
     // 2. Running apps not already covered by pinned items
-    let mut seen_running: HashSet<String> = HashSet::new();
+    let mut seen_running: HashSet<String> = HashSet::with_capacity(windows.len());
     for win in windows {
         let exe_key = win.exe_path.to_ascii_lowercase();
-        if matched_exes.contains(&exe_key) || !seen_running.insert(exe_key.clone()) {
+        if matched_exes.contains(&exe_key) || !seen_running.insert(exe_key) {
             continue;
         }
         items.push(TaskbarItem {
-            id: format!("running:{}", normalize_key(&win.exe_stem)),
-            label: win.title.clone(),
+            id: format!("running:{}", win.norm_exe),
+            label: win.title,
             target: win.exe_path.clone(),
             icon_data_url: extract_icon_data_url(&win.exe_path),
             running: true,
