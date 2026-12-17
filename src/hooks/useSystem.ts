@@ -14,6 +14,20 @@ interface RawNetworkStats {
   total_bytes: number;
 }
 
+export interface SystemStatus {
+  volumePercent: number;
+  muted: boolean;
+  batteryPercent: number | null;
+  batteryCharging: boolean;
+}
+
+interface RawSystemStatus {
+  volume_percent: number;
+  muted: boolean;
+  battery_percent: number | null;
+  battery_charging: boolean;
+}
+
 export interface TaskbarItem {
   id: string;
   label: string;
@@ -41,6 +55,13 @@ const PREVIEW_STATS: NetworkStats = {
   totalBytes: 3.59 * 1024 ** 3,
 };
 
+const PREVIEW_STATUS: SystemStatus = {
+  volumePercent: 72,
+  muted: false,
+  batteryPercent: 100,
+  batteryCharging: false,
+};
+
 const PREVIEW_TITLE = "Nautilus";
 const PREVIEW_RUNNING: ReadonlySet<string> = new Set(["chat"]);
 const EMPTY_RUNNING: ReadonlySet<string> = new Set();
@@ -50,6 +71,15 @@ function mapNetworkStats(raw: RawNetworkStats): NetworkStats {
     downBps: raw.down_bps,
     upBps: raw.up_bps,
     totalBytes: raw.total_bytes,
+  };
+}
+
+function mapSystemStatus(raw: RawSystemStatus): SystemStatus {
+  return {
+    volumePercent: raw.volume_percent,
+    muted: raw.muted,
+    batteryPercent: raw.battery_percent,
+    batteryCharging: raw.battery_charging,
   };
 }
 
@@ -97,6 +127,45 @@ export function useNetworkStats(): NetworkStats {
   }, []);
 
   return stats;
+}
+
+export function useSystemStatus(): SystemStatus {
+  const [status, setStatus] = useState<SystemStatus>(PREVIEW_STATUS);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+
+    let cancelled = false;
+    let unlisten: UnlistenFn | null = null;
+
+    void invoke<RawSystemStatus>("get_system_status")
+      .then((raw) => {
+        if (!cancelled) setStatus(mapSystemStatus(raw));
+      })
+      .catch(() => {});
+
+    void listen<RawSystemStatus>("pavilion://system-status", (event) => {
+      if (!cancelled) setStatus(mapSystemStatus(event.payload));
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  return status;
+}
+
+export function toggleMute(): void {
+  if (!isTauri()) return;
+  void invoke("toggle_mute").catch(() => {});
 }
 
 export function useActiveWindowTitle(): string {
