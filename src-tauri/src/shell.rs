@@ -36,8 +36,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const WATCHDOG_FLAG: &str = "--pavilion-restore-taskbar-watchdog";
 
-const LAYOUT_TICK: Duration = Duration::from_millis(300);
-const TASKBAR_CHECK_EVERY: u32 = 6;
+const LAYOUT_TICK: Duration = Duration::from_millis(750);
+const TASKBAR_CHECK_EVERY: u32 = 3;
 const DOCK_HIDE_DELAY: Duration = Duration::from_millis(420);
 const DOCK_TRIGGER_EDGE_PX: i32 = 4;
 
@@ -47,6 +47,10 @@ static WATCHDOG_SPAWNED: AtomicBool = AtomicBool::new(false);
 static CLICKTHROUGH_RUNNING: AtomicBool = AtomicBool::new(false);
 static DOCK_AUTOHIDE: AtomicBool = AtomicBool::new(true);
 static DOCK_SHOW_DELAY_MS: AtomicU32 = AtomicU32::new(0);
+static TOPBAR_TABBED_HIDE: AtomicBool = AtomicBool::new(false);
+static TOPBAR_PEEKING: AtomicBool = AtomicBool::new(false);
+static TOPBAR_EXPANDED: AtomicBool = AtomicBool::new(false);
+static TOPBAR_HIDDEN_ACTUAL: AtomicBool = AtomicBool::new(false);
 
 pub fn set_dock_show_delay_ms(ms: u32) -> u32 {
     let clamped = ms.min(500);
@@ -258,6 +262,15 @@ pub fn place_dock(hwnd: isize, x: i32, y: i32, width: i32, height: i32) {
 }
 
 /// Returns the physical screen coordinates of the dock's horizontal center & bottom edge.
+pub fn dock_rect() -> Option<(i32, i32, i32, i32)> {
+    if let Ok(guard) = DOCK_TARGET.lock() {
+        if let Some(target) = guard.as_ref() {
+            return Some((target.x, target.y, target.width, target.height));
+        }
+    }
+    None
+}
+
 pub fn dock_center_point() -> (i32, i32) {
     if let Ok(guard) = DOCK_TARGET.lock() {
         if let Some(target) = guard.as_ref() {
@@ -353,9 +366,13 @@ pub fn is_foreground_fullscreen(mon_x: i32, mon_y: i32, mon_w: i32, mon_h: i32) 
     }
 }
 
-pub fn set_fullscreen_active(active: bool) {
-    let prev = FULLSCREEN_ACTIVE.swap(active, Ordering::SeqCst);
-    if prev == active {
+fn sync_topbar_visibility() {
+    let should_hide = FULLSCREEN_ACTIVE.load(Ordering::Relaxed)
+        || (TOPBAR_TABBED_HIDE.load(Ordering::Relaxed)
+            && !TOPBAR_PEEKING.load(Ordering::Relaxed)
+            && !TOPBAR_EXPANDED.load(Ordering::Relaxed));
+    let prev = TOPBAR_HIDDEN_ACTUAL.swap(should_hide, Ordering::SeqCst);
+    if prev == should_hide {
         return;
     }
     if let Ok(guard) = TOPBAR_TARGET.lock() {
@@ -364,12 +381,37 @@ pub fn set_fullscreen_active(active: bool) {
                 unsafe {
                     ShowWindow(
                         target.hwnd as HWND,
-                        if active { SW_HIDE } else { SW_SHOWNOACTIVATE },
+                        if should_hide { SW_HIDE } else { SW_SHOWNOACTIVATE },
                     );
                 }
             }
         }
     }
+}
+
+pub fn set_topbar_tabbed_hide(hide: bool) {
+    let prev = TOPBAR_TABBED_HIDE.swap(hide, Ordering::SeqCst);
+    if !hide {
+        TOPBAR_PEEKING.store(false, Ordering::SeqCst);
+    }
+    if prev != hide {
+        sync_topbar_visibility();
+    }
+}
+
+pub fn set_topbar_expanded_flag(expanded: bool) {
+    let prev = TOPBAR_EXPANDED.swap(expanded, Ordering::SeqCst);
+    if prev != expanded {
+        sync_topbar_visibility();
+    }
+}
+
+pub fn set_fullscreen_active(active: bool) {
+    let prev = FULLSCREEN_ACTIVE.swap(active, Ordering::SeqCst);
+    if prev == active {
+        return;
+    }
+    sync_topbar_visibility();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -601,6 +643,9 @@ pub fn start_dock_clickthrough(
         let mut interactive = false;
         let mut leave_since: Option<Instant> = None;
         let mut edge_since: Option<Instant> = None;
+        let mut top_leave_since: Option<Instant> = None;
+        let mut last_cursor = (i32::MIN, i32::MIN);
+        let mut cursor_idle_since = Instant::now();
 
         while CLICKTHROUGH_RUNNING.load(Ordering::Relaxed) {
             let fullscreen = FULLSCREEN_ACTIVE.load(Ordering::Relaxed);
@@ -609,6 +654,10 @@ pub fn start_dock_clickthrough(
 
             let mut cursor = POINT { x: 0, y: 0 };
             let ok = unsafe { GetCursorPos(&mut cursor) } != 0;
+            if ok && (cursor.x != last_cursor.0 || cursor.y != last_cursor.1) {
+                last_cursor = (cursor.x, cursor.y);
+                cursor_idle_since = Instant::now();
+            }
 
             let left = PILL_LEFT.load(Ordering::Relaxed);
             let right = PILL_RIGHT.load(Ordering::Relaxed);
@@ -681,14 +730,53 @@ pub fn start_dock_clickthrough(
                 }
             }
 
+            // Top Bar peek on top screen edge when auto-hidden over maximized tabbed apps
+            if !fullscreen && TOPBAR_TABBED_HIDE.load(Ordering::Relaxed) && ok {
+                let top_y = TOPBAR_TARGET
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.map(|t| t.y))
+                    .unwrap_or(0);
+                let top_h = TOPBAR_TARGET
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.map(|t| t.height))
+                    .unwrap_or(32);
+                let peeking = TOPBAR_PEEKING.load(Ordering::Relaxed);
+                let expanded = TOPBAR_EXPANDED.load(Ordering::Relaxed);
+                if cursor.y <= top_y + 4 {
+                    top_leave_since = None;
+                    if !peeking {
+                        TOPBAR_PEEKING.store(true, Ordering::SeqCst);
+                        sync_topbar_visibility();
+                    }
+                } else if peeking && !expanded {
+                    if cursor.y <= top_y + top_h + 10 {
+                        top_leave_since = None;
+                    } else {
+                        let started = *top_leave_since.get_or_insert_with(Instant::now);
+                        if started.elapsed() >= Duration::from_millis(320) {
+                            top_leave_since = None;
+                            TOPBAR_PEEKING.store(false, Ordering::SeqCst);
+                            sync_topbar_visibility();
+                        }
+                    }
+                }
+            } else {
+                top_leave_since = None;
+            }
+
             let should_interact = !fullscreen && visible && (inside_pill || menu_open);
             if should_interact != interactive {
                 interactive = should_interact;
                 let _ = dock.set_ignore_cursor_events(!should_interact);
             }
 
+            let cursor_idle = cursor_idle_since.elapsed() >= Duration::from_millis(400);
             let sleep_ms = if fullscreen {
                 120
+            } else if cursor_idle && !inside_pill && !near_pill && !at_bottom_edge && !menu_open {
+                100
             } else if !visible && !near_pill && !at_bottom_edge && !menu_open {
                 60
             } else {
@@ -705,6 +793,17 @@ pub fn update_dock_pill_bounds(pill_left: i32, pill_right: i32) {
     PILL_RIGHT.store(pill_right, Ordering::Relaxed);
 }
 
+#[inline]
+pub fn dock_pill_bounds() -> Option<(i32, i32)> {
+    let l = PILL_LEFT.load(Ordering::Relaxed);
+    let r = PILL_RIGHT.load(Ordering::Relaxed);
+    if r > l {
+        Some((l, r))
+    } else {
+        None
+    }
+}
+
 pub fn shutdown() {
     CLICKTHROUGH_RUNNING.store(false, Ordering::SeqCst);
     WATCHER_RUNNING.store(false, Ordering::SeqCst);
@@ -715,6 +814,17 @@ pub fn shutdown() {
 /* -------------------------------------------------------------------------- */
 /* Dock & System actions                                                      */
 /* -------------------------------------------------------------------------- */
+
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err("Only https URLs are allowed".to_string());
+    }
+    if shell_open(url, None) {
+        Ok(())
+    } else {
+        Err("Failed to open URL".to_string())
+    }
+}
 
 fn shell_open(target: &str, args: Option<&str>) -> bool {
     let file = wide(target);

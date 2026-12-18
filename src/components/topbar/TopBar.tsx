@@ -1,12 +1,12 @@
-import { type MouseEvent, useEffect, useMemo, useState } from "react";
+import { type MouseEvent, useCallback, useEffect, useMemo, useState } from "react";
 import {
-  ArrowDownUp,
   BatteryCharging,
   BatteryFull,
   BatteryLow,
   BatteryMedium,
   Bell,
   Bluetooth,
+  Briefcase,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -16,6 +16,10 @@ import {
   Lock,
   Mic,
   MicOff,
+  Minus,
+  Copy,
+  Square,
+  X,
   Monitor,
   Music,
   PanelBottom,
@@ -28,24 +32,44 @@ import {
   SkipBack,
   SkipForward,
   SlidersHorizontal,
+  Clipboard,
+  Sparkles,
+  StickyNote,
+  Trash2,
+  Flag,
+  Gamepad2,
+  GraduationCap,
+  RotateCcw,
   Sun,
+  Timer,
   Volume1,
   Volume2,
   VolumeX,
   Wifi,
   WifiOff,
 } from "lucide-react";
-import { useClock } from "../hooks/useClock";
+import {
+  SystemMonitorNetworkSub,
+  TopBarClockDisplay,
+  TopBarNetworkButton,
+} from "./TopBarWidgets";
+import { formatTimerClock, useFocusTimer } from "../../hooks/useFocusTimer";
+import { AMBIENT_SOUNDS, type AmbientSoundId } from "../../utils/ambientAudio";
+import { getTranslations, LANG_LOCALE } from "../../i18n/translations";
+import { getJpStrings } from "../../i18n/japaneseI18n";
+import { JP_SETTINGS_KEY, loadJpSettings, saveJpSettings, type JpSettings } from "../../data/japaneseData";
 import {
   formatBytes,
   activateTrayItem,
-  formatSpeed,
   getTrayItems,
   openNativeTray,
   getBrightness,
   launchFilePath,
   openClipboardHistory,
   openNotifications,
+  openJapaneseQuizWindow,
+  openJapaneseWindow,
+  openSettingsWindow,
   quitTrayItem,
   searchSpotlightApps,
   setBrightness,
@@ -65,21 +89,30 @@ import {
   toggleMute,
   useActiveWindowTitle,
   useMediaInfo,
-  useNetworkStats,
   useSystemMonitor,
-  PAVILION_ACCENTS,
   getAudioOutputs,
-  getTaskbarHidden,
-  restartPavilion,
   setAudioOutput,
   type AudioOutputDevice,
   setDockShowDelayMs,
   setGenieDurationMs,
   setGenieEnabled,
-  setTaskbarHidden,
+  listAppAudioSessions,
+  setAppAudioVolume,
+  toggleAppAudioMute,
+  trimMemoryNow,
+  controlActiveWindow,
+  setAutohideTopbarTabbed,
+  setMergeTitlebarEnabled,
+  setSpotlightHotkey,
+  setTitlebarExcludedApps,
+  useActiveWindowState,
+  useSpotlightHotkey,
+  useWorkspaceMode,
+  type AppAudioSession,
+  type WorkspaceMode,
   usePavilionPrefs,
   useSystemStatus,
-} from "../hooks/useSystem";
+} from "../../hooks/useSystem";
 
 type OpenPanel =
   | null
@@ -93,8 +126,9 @@ type OpenPanel =
   | "wifi"
   | "control"
   | "spotlight"
+  | "focus"
   | "tray"
-  | "settings"
+  | "note"
   | "calendar";
 
 interface AnchorRect {
@@ -103,7 +137,6 @@ interface AnchorRect {
 }
 
 const MENUS = ["File", "Edit", "View", "Apps"] as const;
-const WEEKDAYS = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"] as const;
 
 function clampPopoverLeft(targetLeft: number, width: number): number {
   const maxLeft = Math.max(8, window.innerWidth - width - 8);
@@ -146,16 +179,106 @@ function evalQuickMath(input: string): string | null {
   return null;
 }
 
+
+interface ColorPreview {
+  hex: string;
+  rgb: string;
+}
+
+function evalColorPreview(input: string): ColorPreview | null {
+  const m = input.trim().match(/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/);
+  if (!m) return null;
+  let raw = m[1].toUpperCase();
+  if (raw.length === 3) {
+    raw = raw.split("").map((c) => c + c).join("");
+  }
+  const r = parseInt(raw.slice(0, 2), 16);
+  const g = parseInt(raw.slice(2, 4), 16);
+  const b = parseInt(raw.slice(4, 6), 16);
+  return { hex: "#" + raw, rgb: "rgb(" + r + ", " + g + ", " + b + ")" };
+}
+
+interface UnitConvertResult {
+  expr: string;
+  result: string;
+}
+
+const LENGTH_TO_M: Record<string, number> = {
+  km: 1000, m: 1, cm: 0.01, mm: 0.001,
+  mi: 1609.344, ft: 0.3048, in: 0.0254, yd: 0.9144,
+};
+
+const WEIGHT_TO_G: Record<string, number> = {
+  kg: 1000, g: 1, lb: 453.59237, lbs: 453.59237, oz: 28.349523,
+};
+
+const DATA_TO_BYTES: Record<string, number> = {
+  b: 1, kb: 1024, mb: 1024 ** 2, gb: 1024 ** 3, tb: 1024 ** 4,
+};
+
+function formatConv(val: number): string {
+  if (!Number.isFinite(val)) return "";
+  if (Math.abs(val) >= 1000 || Number.isInteger(val)) return String(Number(val.toFixed(2)));
+  return String(Number(val.toFixed(4)));
+}
+
+function evalUnitConvert(input: string): UnitConvertResult | null {
+  const m = input.trim().toLowerCase().match(/^(-?d+(?:.d+)?)s*([a-z]+)s+(?:to|in|->)s+([a-z]+)$/);
+  if (!m) return null;
+  const value = Number(m[1]);
+  const from = m[2];
+  const to = m[3];
+  if (!Number.isFinite(value)) return null;
+
+  let out: number | null = null;
+  if (from in LENGTH_TO_M && to in LENGTH_TO_M) {
+    out = (value * LENGTH_TO_M[from]) / LENGTH_TO_M[to];
+  } else if (from in WEIGHT_TO_G && to in WEIGHT_TO_G) {
+    out = (value * WEIGHT_TO_G[from]) / WEIGHT_TO_G[to];
+  } else if (from in DATA_TO_BYTES && to in DATA_TO_BYTES) {
+    out = (value * DATA_TO_BYTES[from]) / DATA_TO_BYTES[to];
+  } else if (["c", "f", "k"].includes(from) && ["c", "f", "k"].includes(to)) {
+    const c = from === "c" ? value : from === "f" ? (value - 32) * (5 / 9) : value - 273.15;
+    out = to === "c" ? c : to === "f" ? c * (9 / 5) + 32 : c + 273.15;
+  }
+  if (out === null) return null;
+  return { expr: value + " " + from + " -> " + to, result: formatConv(out) + " " + to };
+}
+
+const QUICK_NOTE_KEY = "pavilion.quickNote.v1";
+
 export function TopBar() {
-  const [prefs, updatePrefs, resetPrefs] = usePavilionPrefs();
-  const [settingsTab, setSettingsTab] = useState<"general" | "appearance" | "system">("general");
-  const [taskbarHidden, setTaskbarHiddenState] = useState(true);
-  const [backupNotice, setBackupNotice] = useState<string | null>(null);
-  const { date, time } = useClock(prefs.clock24h);
-  const stats = useNetworkStats();
+  const [prefs, updatePrefs] = usePavilionPrefs();
+  const t = useMemo(() => getTranslations(prefs.language), [prefs.language]);
+  const focus = useFocusTimer();
+  const jt = useMemo(() => getJpStrings(prefs.language), [prefs.language]);
+  const [jpCfg, setJpCfg] = useState<JpSettings>(() => loadJpSettings());
+
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === JP_SETTINGS_KEY) setJpCfg(loadJpSettings());
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  useEffect(() => {
+    if (!jpCfg.enabled) return;
+    const ms = Math.max(1, jpCfg.intervalMin) * 60_000;
+    const id = window.setInterval(() => {
+      openJapaneseQuizWindow(false, jpCfg.pauseFullscreen);
+    }, ms);
+    return () => window.clearInterval(id);
+  }, [jpCfg.enabled, jpCfg.intervalMin, jpCfg.pauseFullscreen]);
   const status = useSystemStatus();
   const media = useMediaInfo();
   const activeApp = useActiveWindowTitle();
+  const winState = useActiveWindowState();
+  const handleGlobalSpotlight = useCallback(() => {
+    setAnchor({ left: window.innerWidth / 2 - 190, right: window.innerWidth / 2 + 190 });
+    setOpenPanel((prev) => (prev === "spotlight" ? null : "spotlight"));
+  }, []);
+  useSpotlightHotkey(handleGlobalSpotlight);
 
   const [openPanel, setOpenPanel] = useState<OpenPanel>(null);
   const [anchor, setAnchor] = useState<AnchorRect | null>(null);
@@ -167,9 +290,48 @@ export function TopBar() {
   const [selectedTray, setSelectedTray] = useState<TrayItem | null>(null);
   const [brightness, setBrightnessState] = useState<number | null>(null);
   const [audioOutputs, setAudioOutputs] = useState<AudioOutputDevice[]>([]);
+  const [appAudioSessions, setAppAudioSessions] = useState<AppAudioSession[]>([]);
+  const [workspaceMode, setWorkspaceMode] = useWorkspaceMode();
   const [spotQuery, setSpotQuery] = useState("");
   const [spotResults, setSpotResults] = useState<SpotlightApp[]>([]);
   const [spotIdx, setSpotIdx] = useState(0);
+  const [clipPreview, setClipPreview] = useState<string | null>(null);
+  const [clipStatus, setClipStatus] = useState<"idle" | "empty" | "blocked">("idle");
+  const [spotCopied, setSpotCopied] = useState<string | null>(null);
+  const [quickNote, setQuickNote] = useState<string>(() => {
+    try { return localStorage.getItem(QUICK_NOTE_KEY) ?? ""; } catch { return ""; }
+  });
+  const [noteCopied, setNoteCopied] = useState(false);
+  const handleNoteChange = useCallback((val: string) => {
+    setQuickNote(val);
+    try { localStorage.setItem(QUICK_NOTE_KEY, val); } catch {}
+  }, []);
+  const copyTextQuick = useCallback((text: string, tag: string) => {
+    if (!navigator.clipboard?.writeText) return;
+    void navigator.clipboard.writeText(text).then(() => {
+      setSpotCopied(tag);
+      window.setTimeout(() => setSpotCopied((c) => (c === tag ? null : c)), 1200);
+    }).catch(() => {});
+  }, []);
+  const readClipboardPreview = useCallback(() => {
+    if (!navigator.clipboard?.readText) {
+      setClipPreview(null);
+      setClipStatus("blocked");
+      return;
+    }
+    void navigator.clipboard.readText().then((txt) => {
+      if (!txt || !txt.trim()) {
+        setClipPreview(null);
+        setClipStatus("empty");
+      } else {
+        setClipPreview(txt.slice(0, 240));
+        setClipStatus("idle");
+      }
+    }).catch(() => {
+      setClipPreview(null);
+      setClipStatus("blocked");
+    });
+  }, []);
 
   const monitor = useSystemMonitor(openPanel === "monitor");
 
@@ -183,9 +345,12 @@ export function TopBar() {
     void getAutohideDock().then(setAutohide);
     void getAutostart().then(setAutostartState);
     setGenieEnabled(prefs.genieEnabled);
+    setMergeTitlebarEnabled(prefs.mergeTitlebar);
+    setAutohideTopbarTabbed(prefs.autohideTopbarTabbed);
+    setSpotlightHotkey(prefs.spotlightHotkey);
+    setTitlebarExcludedApps(prefs.titlebarExcludedApps);
     setGenieDurationMs(prefs.genieDurationMs);
     setDockShowDelayMs(prefs.dockShowDelayMs);
-    void getTaskbarHidden().then(setTaskbarHiddenState);
   }, []);
 
   useEffect(() => {
@@ -198,6 +363,8 @@ export function TopBar() {
         setTrayItems(items);
         setTrayLoading(false);
       });
+    } else if (openPanel === "volume") {
+      void listAppAudioSessions().then(setAppAudioSessions);
     } else if (openPanel === "control") {
       void getAudioOutputs().then(setAudioOutputs);
       void getBrightness().then((b) => {
@@ -212,8 +379,20 @@ export function TopBar() {
 
   useEffect(() => {
     if (openPanel !== "spotlight") return;
+    let cancelled = false;
     setSpotIdx(0);
-    void searchSpotlightApps(spotQuery).then(setSpotResults);
+    const tid = window.setTimeout(
+      () => {
+        void searchSpotlightApps(spotQuery).then((res) => {
+          if (!cancelled) setSpotResults(res);
+        });
+      },
+      spotQuery ? 60 : 0,
+    );
+    return () => {
+      cancelled = true;
+      window.clearTimeout(tid);
+    };
   }, [spotQuery, openPanel]);
 
   useEffect(() => {
@@ -243,11 +422,11 @@ export function TopBar() {
 
   const calendarLabel = useMemo(
     () =>
-      new Date(calMonth.year, calMonth.month, 1).toLocaleDateString(undefined, {
+      new Date(calMonth.year, calMonth.month, 1).toLocaleDateString(LANG_LOCALE[prefs.language], {
         month: "long",
         year: "numeric",
       }),
-    [calMonth.year, calMonth.month],
+    [calMonth.year, calMonth.month, prefs.language],
   );
 
   const togglePanel = (
@@ -307,6 +486,40 @@ export function TopBar() {
     fn();
   };
 
+
+  const applyWorkspaceMode = (next: WorkspaceMode) => {
+    setWorkspaceMode(next);
+    if (next === "gaming") {
+      updatePrefs({ reduceMotion: true });
+      void setGenieEnabled(false);
+      const nextJp = { ...jpCfg, enabled: false };
+      setJpCfg(nextJp);
+      saveJpSettings(nextJp);
+      focus.selectAmbient("off");
+      trimMemoryNow();
+    } else if (next === "study") {
+      updatePrefs({ reduceMotion: false });
+      void setGenieEnabled(true);
+      const nextJp = { ...jpCfg, enabled: true };
+      setJpCfg(nextJp);
+      saveJpSettings(nextJp);
+      focus.selectAmbient("rain");
+    } else if (next === "work") {
+      updatePrefs({ reduceMotion: false });
+      void setGenieEnabled(true);
+      const nextJp = { ...jpCfg, enabled: false };
+      setJpCfg(nextJp);
+      saveJpSettings(nextJp);
+      if (!focus.running) {
+        focus.switchMode("pomodoro");
+      }
+    } else {
+      updatePrefs({ reduceMotion: false });
+      void setGenieEnabled(true);
+      focus.selectAmbient("off");
+    }
+  };
+
   const renderVolumeIcon = () => {
     if (status.muted || status.volumePercent === 0) {
       return <VolumeX size={14} strokeWidth={2.2} />;
@@ -330,6 +543,24 @@ export function TopBar() {
       ? Math.min(100, (monitor.memUsedBytes / monitor.memTotalBytes) * 100)
       : 0;
 
+  const menuLabel = (menu: (typeof MENUS)[number]) => {
+    if (menu === "File") return t.menuFile;
+    if (menu === "Edit") return t.menuEdit;
+    if (menu === "View") return t.menuView;
+    return t.menuApps;
+  };
+
+  const ambientLabel = (id: AmbientSoundId) => {
+    switch (id) {
+      case "rain": return t.soundRain;
+      case "waves": return t.soundWaves;
+      case "fire": return t.soundFire;
+      case "cafe": return t.soundCafe;
+      case "white": return t.soundWhite;
+      default: return t.soundOff;
+    }
+  };
+
   return (
     <div className="topbar-shell">
       <header className="topbar">
@@ -338,15 +569,17 @@ export function TopBar() {
             type="button"
             className="topbar__power"
             aria-label="Power"
-            title="Keluar dari Pavilion Space"
+            title={t.quitPavilionTitle}
             onClick={quitPavilion}
           >
             <Power size={13} strokeWidth={2.4} />
           </button>
-          <span className="topbar__app" title={activeApp}>
-            {activeApp}
-          </span>
-          <nav className="topbar__menus" aria-label="Menu aplikasi">
+          {prefs.showActiveApp && (
+            <span className="topbar__app" title={activeApp}>
+              {activeApp}
+            </span>
+          )}
+          <nav className="topbar__menus" aria-label={t.appMenusAria}>
             {MENUS.map((menu) => (
               <button
                 key={menu}
@@ -354,7 +587,7 @@ export function TopBar() {
                 className={`topbar__menu${openPanel === menu ? " is-active" : ""}`}
                 onClick={(e) => togglePanel(menu, e)}
               >
-                {menu}
+                {menuLabel(menu)}
               </button>
             ))}
           </nav>
@@ -382,23 +615,17 @@ export function TopBar() {
         <div className="topbar__right">
           <span className="topbar__rec" aria-hidden="true" />
           {prefs.showNetworkSpeed && (
-          <button
-            type="button"
-            className={`topbar__icon-btn topbar__net${openPanel === "monitor" ? " is-active" : ""}`}
-            title="System Monitor (CPU, RAM & Jaringan)"
+          <TopBarNetworkButton
+            active={openPanel === "monitor"}
+            title={t.systemMonitorTitle}
             onClick={(e) => togglePanel("monitor", e)}
-          >
-            <ArrowDownUp size={12} strokeWidth={2.2} />
-            <span>{formatSpeed(stats.downBps + stats.upBps)}</span>
-            <span className="topbar__sigma">Σ</span>
-            <span>{formatBytes(stats.totalBytes)}</span>
-          </button>
+          />
           )}
           <button
             type="button"
             className={`topbar__icon-btn topbar__mic-btn${status.micMuted ? " is-muted" : ""}`}
-            aria-label={status.micMuted ? "Mikrofon dibisukan" : "Mikrofon aktif"}
-            title={status.micMuted ? "Unmute Mikrofon" : "Mute Mikrofon"}
+            aria-label={status.micMuted ? t.micMutedAria : t.micActiveAria}
+            title={status.micMuted ? t.unmuteMic : t.muteMic}
             onClick={() => toggleMicMute()}
           >
             {status.micMuted ? (
@@ -423,31 +650,72 @@ export function TopBar() {
           <button
             type="button"
             className={`topbar__icon-btn${openPanel === "volume" ? " is-active" : ""}`}
-            aria-label={status.muted ? "Volume dibisukan" : `Volume ${status.volumePercent}%`}
-            title="Atur Volume"
+            aria-label={status.muted ? t.muted : `${t.sound} ${status.volumePercent}%`}
+            title={t.adjustVolume}
             onClick={(e) => togglePanel("volume", e)}
           >
             {renderVolumeIcon()}
-            <span>{status.muted ? "Mute" : `${status.volumePercent}%`}</span>
+            <span>{status.muted ? t.mute : `${status.volumePercent}%`}</span>
           </button>
           {status.batteryPercent !== null && (
             <span
               className="topbar__stat"
               title={
-                status.batteryCharging
-                  ? `Baterai ${status.batteryPercent}% (Mengisi daya)`
-                  : `Baterai ${status.batteryPercent}%`
+                t.batteryLabel(status.batteryPercent, status.batteryCharging)
               }
             >
               {renderBatteryIcon()}
               <span>{status.batteryPercent}%</span>
             </span>
           )}
+          {prefs.showKanaPop && (
+          <button
+            type="button"
+            className={`topbar__icon-btn topbar__jp-btn${jpCfg.enabled ? " is-enabled" : ""}`}
+            aria-label={jt.topBarTitle}
+            title={jt.topBarTitle}
+            onClick={() => {
+              setOpenPanel(null);
+              openJapaneseWindow();
+            }}
+          >
+            <span className="topbar__jp-glyph">あ</span>
+            {jpCfg.enabled && <span className="topbar__jp-dot" aria-hidden="true" />}
+          </button>
+          )}
+          {prefs.showQuickNote && (
+          <button
+            type="button"
+            className={`topbar__icon-btn${openPanel === "note" ? " is-active" : ""}`}
+            aria-label={t.quickNoteTitle}
+            title={t.quickNoteTitle}
+            onClick={(e) => togglePanel("note", e)}
+          >
+            <StickyNote size={13.5} strokeWidth={2.1} />
+          </button>
+          )}
+          {prefs.showFocusPill && (
+          <button
+            type="button"
+            className={`topbar__icon-btn topbar__focus-pill${openPanel === "focus" ? " is-active" : ""}${focus.pillActive ? " is-running" : ""}`}
+            aria-label={t.focus}
+            title={t.focusTitle}
+            onClick={(e) => togglePanel("focus", e)}
+          >
+            <Timer size={13.5} strokeWidth={2.2} />
+            {focus.pillActive && (
+              <>
+                <span className="topbar__focus-dot" aria-hidden="true" />
+                <span className="topbar__focus-time">{focus.pillText}</span>
+              </>
+            )}
+          </button>
+          )}
           <button
             type="button"
             className={`topbar__icon-btn${openPanel === "spotlight" ? " is-active" : ""}`}
-            aria-label="Spotlight Search"
-            title="Spotlight Search"
+            aria-label={t.spotlightTitle}
+            title={t.spotlightTitle}
             onClick={(e) => togglePanel("spotlight", e)}
           >
             <Search size={13.5} strokeWidth={2.2} />
@@ -455,35 +723,61 @@ export function TopBar() {
           <button
             type="button"
             className={`topbar__icon-btn topbar__tray-btn${openPanel === "tray" ? " is-active" : ""}`}
-            aria-label="System Tray"
-            title="System Tray"
+            aria-label={t.trayTitle}
+            title={t.trayTitle}
             onClick={(e) => togglePanel("tray", e)}
           >
             <ChevronUp size={14} strokeWidth={2.3} />
           </button>
+          {prefs.showWorkspacePill && workspaceMode !== "default" && (
+            <button
+              type="button"
+              className={`topbar__icon-btn topbar__mode-pill is-${workspaceMode}`}
+              title={t.workspaceMode}
+              onClick={(e) => togglePanel("control", e)}
+            >
+              {workspaceMode === "work" ? (
+                <Briefcase size={12.5} strokeWidth={2.2} />
+              ) : workspaceMode === "gaming" ? (
+                <Gamepad2 size={13} strokeWidth={2.2} />
+              ) : (
+                <GraduationCap size={13} strokeWidth={2.2} />
+              )}
+              <span>
+                {workspaceMode === "work"
+                  ? t.modeWork
+                  : workspaceMode === "gaming"
+                    ? t.modeGaming
+                    : t.modeStudy}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             className={`topbar__icon-btn${openPanel === "control" ? " is-active" : ""}`}
-            aria-label="Control Center"
-            title="Control Center"
+            aria-label={t.controlCenterTitle}
+            title={t.controlCenterTitle}
             onClick={(e) => togglePanel("control", e)}
           >
             <SlidersHorizontal size={13.5} strokeWidth={2.2} />
           </button>
           <button
             type="button"
-            className={`topbar__icon-btn${openPanel === "settings" ? " is-active" : ""}`}
-            aria-label="Pengaturan"
-            title="Pavilion Settings"
-            onClick={(e) => togglePanel("settings", e)}
+            className="topbar__icon-btn"
+            aria-label={t.settingsTitle}
+            title={t.settingsTitle}
+            onClick={() => {
+              setOpenPanel(null);
+              openSettingsWindow();
+            }}
           >
             <Settings size={13.5} strokeWidth={2.2} />
           </button>
           <button
             type="button"
             className="topbar__icon-btn"
-            aria-label="Notifikasi"
-            title="Notification Center (Win+N)"
+            aria-label={t.notificationsTitle}
+            title={t.notificationsTitle}
             onClick={() => {
               setOpenPanel(null);
               openNotifications();
@@ -496,12 +790,52 @@ export function TopBar() {
             className={`topbar__icon-btn topbar__clock-btn${
               openPanel === "calendar" ? " is-active" : ""
             }`}
-            title="Buka Kalender"
+            title={t.calendarTitle}
             onClick={(e) => togglePanel("calendar", e)}
           >
-            {prefs.showDate && <span className="topbar__date">{date}</span>}
-            <span className="topbar__time">{time}</span>
+            <TopBarClockDisplay
+              hour24={prefs.clock24h}
+              language={prefs.language}
+              showDate={prefs.showDate}
+              showSeconds={prefs.clockSeconds}
+              showWeekday={prefs.showWeekday}
+            />
           </button>
+          {prefs.showWindowControls && winState.hasWindow && (
+            <div className="topbar__win-controls">
+              <button
+                type="button"
+                className="topbar__win-btn"
+                title={t.minimizeWin}
+                aria-label={t.minimizeWin}
+                onClick={() => controlActiveWindow("minimize")}
+              >
+                <Minus size={12} strokeWidth={2.2} />
+              </button>
+              <button
+                type="button"
+                className="topbar__win-btn"
+                title={winState.maximized ? t.restoreWin : t.maximizeWin}
+                aria-label={winState.maximized ? t.restoreWin : t.maximizeWin}
+                onClick={() => controlActiveWindow("maximize")}
+              >
+                {winState.maximized ? (
+                  <Copy size={10.5} strokeWidth={2.1} />
+                ) : (
+                  <Square size={10.5} strokeWidth={2.1} />
+                )}
+              </button>
+              <button
+                type="button"
+                className="topbar__win-btn is-close"
+                title={t.closeWin}
+                aria-label={t.closeWin}
+                onClick={() => controlActiveWindow("close")}
+              >
+                <X size={12.5} strokeWidth={2.2} />
+              </button>
+            </div>
+          )}
         </div>
       </header>
 
@@ -518,21 +852,21 @@ export function TopBar() {
                 className="topbar-popover__item"
                 onClick={() => runAndClose(() => launchDockApp("files"))}
               >
-                New Explorer Window
+                {t.newExplorer}
               </button>
               <button
                 type="button"
                 className="topbar-popover__item"
                 onClick={() => runAndClose(() => launchDockApp("terminal"))}
               >
-                Open Terminal
+                {t.openTerminal}
               </button>
               <button
                 type="button"
                 className="topbar-popover__item"
                 onClick={() => runAndClose(() => launchDockApp("settings"))}
               >
-                Windows Settings
+                {t.windowsSettings}
               </button>
               <div className="topbar-popover__sep" />
               <button
@@ -540,7 +874,7 @@ export function TopBar() {
                 className="topbar-popover__item is-danger"
                 onClick={() => runAndClose(quitPavilion)}
               >
-                Quit Pavilion Space
+                {t.quitApp}
               </button>
             </div>
           )}
@@ -556,21 +890,21 @@ export function TopBar() {
                 className="topbar-popover__item"
                 onClick={() => runAndClose(() => openClipboardHistory())}
               >
-                Clipboard History (Win+V)
+                {t.clipboardHistory}
               </button>
               <button
                 type="button"
                 className="topbar-popover__item"
                 onClick={() => runAndClose(() => launchDockApp("notes"))}
               >
-                Open Notepad
+                {t.openNotes}
               </button>
               <button
                 type="button"
                 className="topbar-popover__item"
                 onClick={() => runAndClose(() => launchDockApp("trash"))}
               >
-                Open Recycle Bin
+                {t.openRecycleBin}
               </button>
             </div>
           )}
@@ -582,11 +916,11 @@ export function TopBar() {
               onClick={(e) => e.stopPropagation()}
             >
               <button type="button" className="topbar-popover__item" onClick={toggleAutohide}>
-                <span>Auto-Hide Dock</span>
+                <span>{t.autoHideDock}</span>
                 {autohide && <Check size={13} />}
               </button>
               <button type="button" className="topbar-popover__item" onClick={toggleAutostart}>
-                <span>Launch at Startup</span>
+                <span>{t.launchAtStartup}</span>
                 {autostart && <Check size={13} />}
               </button>
               <div className="topbar-popover__sep" />
@@ -595,7 +929,7 @@ export function TopBar() {
                 className="topbar-popover__item"
                 onClick={() => runAndClose(() => launchDockApp("desktop"))}
               >
-                Show Desktop (Win+D)
+                {t.showDesktop}
               </button>
               <div className="topbar-popover__sep" />
               <button
@@ -603,28 +937,28 @@ export function TopBar() {
                 className="topbar-popover__item"
                 onClick={() => runAndClose(() => snapActiveWindow("left"))}
               >
-                Snap Window Left
+                {t.snapLeft}
               </button>
               <button
                 type="button"
                 className="topbar-popover__item"
                 onClick={() => runAndClose(() => snapActiveWindow("right"))}
               >
-                Snap Window Right
+                {t.snapRight}
               </button>
               <button
                 type="button"
                 className="topbar-popover__item"
                 onClick={() => runAndClose(() => snapActiveWindow("center"))}
               >
-                Center Window
+                {t.snapCenter}
               </button>
               <button
                 type="button"
                 className="topbar-popover__item"
                 onClick={() => runAndClose(() => snapActiveWindow("maximize"))}
               >
-                Maximize Window
+                {t.snapMaximize}
               </button>
             </div>
           )}
@@ -640,28 +974,28 @@ export function TopBar() {
                 className="topbar-popover__item"
                 onClick={() => runAndClose(() => launchDockApp("taskmgr"))}
               >
-                Task Manager
+                {t.taskManager}
               </button>
               <button
                 type="button"
                 className="topbar-popover__item"
                 onClick={() => runAndClose(() => launchDockApp("terminal"))}
               >
-                Terminal
+                {t.terminalApp}
               </button>
               <button
                 type="button"
                 className="topbar-popover__item"
                 onClick={() => runAndClose(() => launchDockApp("files"))}
               >
-                File Explorer
+                {t.fileExplorer}
               </button>
               <button
                 type="button"
                 className="topbar-popover__item"
                 onClick={() => runAndClose(() => launchDockApp("settings"))}
               >
-                Settings
+                {t.windowsSettings}
               </button>
               <button
                 type="button"
@@ -679,9 +1013,9 @@ export function TopBar() {
               onClick={(e) => e.stopPropagation()}
             >
               <div className="topbar-popover__header">
-                <span>Now Playing</span>
+                <span>{t.nowPlaying}</span>
                 <span className="topbar-media__badge">
-                  {media.playing ? "Playing" : "Paused"}
+                  {media.playing ? t.playing : t.paused}
                 </span>
               </div>
               <div className="topbar-media__title" title={media.title}>
@@ -696,8 +1030,8 @@ export function TopBar() {
                 <button
                   type="button"
                   className="topbar-media__btn"
-                  aria-label="Sebelumnya"
-                  title="Previous"
+                  aria-label={t.previousTrack}
+                  title={t.previousTrack}
                   onClick={() => sendMediaControl("prev")}
                 >
                   <SkipBack size={15} strokeWidth={2.2} />
@@ -705,8 +1039,8 @@ export function TopBar() {
                 <button
                   type="button"
                   className="topbar-media__btn is-primary"
-                  aria-label={media.playing ? "Pause" : "Play"}
-                  title={media.playing ? "Pause" : "Play"}
+                  aria-label={t.playPause}
+                  title={t.playPause}
                   onClick={() => sendMediaControl("play_pause")}
                 >
                   {media.playing ? (
@@ -718,8 +1052,8 @@ export function TopBar() {
                 <button
                   type="button"
                   className="topbar-media__btn"
-                  aria-label="Berikutnya"
-                  title="Next"
+                  aria-label={t.nextTrack}
+                  title={t.nextTrack}
                   onClick={() => sendMediaControl("next")}
                 >
                   <SkipForward size={15} strokeWidth={2.2} />
@@ -735,16 +1069,14 @@ export function TopBar() {
               onClick={(e) => e.stopPropagation()}
             >
               <div className="topbar-popover__header">
-                <span>System Monitor</span>
-                <span className="topbar-monitor__sub">
-                  ↓ {formatSpeed(stats.downBps)} · ↑ {formatSpeed(stats.upBps)}
-                </span>
+                <span>{t.systemMonitor}</span>
+                <SystemMonitorNetworkSub />
               </div>
 
               <div className="topbar-monitor__metric">
                 <div className="topbar-monitor__row">
                   <span className="topbar-monitor__label">
-                    <Cpu size={12} strokeWidth={2.2} /> CPU
+                    <Cpu size={12} strokeWidth={2.2} /> {t.cpuUsage}
                   </span>
                   <span className="topbar-monitor__val">
                     {monitor ? `${monitor.cpuPercent.toFixed(1)}%` : "…"}
@@ -761,7 +1093,7 @@ export function TopBar() {
               <div className="topbar-monitor__metric">
                 <div className="topbar-monitor__row">
                   <span className="topbar-monitor__label">
-                    <HardDrive size={12} strokeWidth={2.2} /> RAM
+                    <HardDrive size={12} strokeWidth={2.2} /> {t.ramUsage}
                   </span>
                   <span className="topbar-monitor__val">
                     {monitor
@@ -777,8 +1109,49 @@ export function TopBar() {
                 </div>
               </div>
 
+              
+              {monitor && monitor.disks.length > 0 && (
+                <div className="topbar-monitor__metric">
+                  <div className="topbar-monitor__row">
+                    <span className="topbar-monitor__label">
+                      <HardDrive size={12} strokeWidth={2.2} /> {t.storageLabel}
+                    </span>
+                  </div>
+                  <div className="topbar-monitor__disks">
+                    {monitor.disks.map((d) => {
+                      const pct = d.totalBytes > 0 ? Math.min(100, Math.round((d.usedBytes / d.totalBytes) * 100)) : 0;
+                      return (
+                        <div key={d.mount} className="topbar-monitor__disk-row">
+                          <div className="topbar-monitor__row">
+                            <span className="topbar-monitor__disk-lbl">{d.mount}</span>
+                            <span className="topbar-monitor__val">
+                              {formatBytes(d.usedBytes)} / {formatBytes(d.totalBytes)} ({pct}%)
+                            </span>
+                          </div>
+                          <div className="topbar-monitor__bar">
+                            <div className="topbar-monitor__fill is-ram" style={{ width: `${pct}%` }} />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {monitor && monitor.batteryLifeSecs !== null && (
+                <div className="topbar-monitor__row topbar-monitor__bat">
+                  <span className="topbar-monitor__label">
+                    <BatteryMedium size={12} strokeWidth={2.2} /> {t.batteryRemaining}
+                  </span>
+                  <span className="topbar-monitor__val">
+                    ~{Math.floor(monitor.batteryLifeSecs / 3600)}h{" "}
+                    {Math.floor((monitor.batteryLifeSecs % 3600) / 60)}m
+                  </span>
+                </div>
+              )}
+
               <div className="topbar-popover__sep" />
-              <div className="topbar-monitor__section-title">Top RAM Apps</div>
+              <div className="topbar-monitor__section-title">{t.topMemoryApps}</div>
               <div className="topbar-monitor__procs">
                 {monitor && monitor.topProcesses.length > 0 ? (
                   monitor.topProcesses.map((proc) => (
@@ -792,7 +1165,7 @@ export function TopBar() {
                     </div>
                   ))
                 ) : (
-                  <div className="topbar-popover__meta">Memuat data proses…</div>
+                  <div className="topbar-popover__meta">{t.loadingProcesses}</div>
                 )}
               </div>
 
@@ -802,7 +1175,7 @@ export function TopBar() {
                 className="topbar-popover__item"
                 onClick={() => runAndClose(() => launchDockApp("taskmgr"))}
               >
-                Open Task Manager...
+                {t.openTaskManager}
               </button>
             </div>
           )}
@@ -810,19 +1183,19 @@ export function TopBar() {
           {openPanel === "volume" && (
             <div
               className="topbar-popover topbar-popover--right"
-              style={rightPopoverStyle(220)}
+              style={rightPopoverStyle(268)}
               onClick={(e) => e.stopPropagation()}
             >
               <div className="topbar-popover__header">
-                <span>Sound</span>
-                <span>{status.muted ? "Muted" : `${status.volumePercent}%`}</span>
+                <span>{t.sound}</span>
+                <span>{status.muted ? t.muted : `${status.volumePercent}%`}</span>
               </div>
               <div className="topbar-popover__slider-row">
                 <button
                   type="button"
                   className="topbar-popover__mini-btn"
                   onClick={toggleMute}
-                  title={status.muted ? "Unmute" : "Mute"}
+                  title={status.muted ? t.unmute : t.mute}
                 >
                   {renderVolumeIcon()}
                 </button>
@@ -834,6 +1207,68 @@ export function TopBar() {
                   onChange={(e) => setVolume(Number(e.target.value))}
                   className="topbar-slider"
                 />
+              </div>
+
+              <div className="topbar-popover__sep" />
+              <div className="topbar-mixer">
+                <div className="topbar-mixer__title">{t.appMixer}</div>
+                {appAudioSessions.length === 0 ? (
+                  <div className="topbar-mixer__empty">{t.noAudioApps}</div>
+                ) : (
+                  <div className="topbar-mixer__list">
+                    {appAudioSessions.map((sess) => (
+                      <div key={sess.pid} className="topbar-mixer__item">
+                        <div className="topbar-mixer__head">
+                          <span className="topbar-mixer__name" title={sess.name}>
+                            {sess.name}
+                          </span>
+                          <span className="topbar-mixer__pct">
+                            {sess.muted ? t.mute : `${sess.volumePercent}%`}
+                          </span>
+                        </div>
+                        <div className="topbar-popover__slider-row">
+                          <button
+                            type="button"
+                            className="topbar-popover__mini-btn"
+                            title={sess.muted ? t.unmute : t.mute}
+                            onClick={() => {
+                              setAppAudioSessions((prev) =>
+                                prev.map((s) =>
+                                  s.pid === sess.pid ? { ...s, muted: !s.muted } : s,
+                                ),
+                              );
+                              void toggleAppAudioMute(sess.pid);
+                            }}
+                          >
+                            {sess.muted || sess.volumePercent === 0 ? (
+                              <VolumeX size={13} strokeWidth={2.2} />
+                            ) : (
+                              <Volume2 size={13} strokeWidth={2.2} />
+                            )}
+                          </button>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            value={sess.muted ? 0 : sess.volumePercent}
+                            onChange={(e) => {
+                              const val = Number(e.target.value);
+                              setAppAudioSessions((prev) =>
+                                prev.map((s) =>
+                                  s.pid === sess.pid
+                                    ? { ...s, volumePercent: val, muted: val === 0 ? s.muted : false }
+                                    : s,
+                                ),
+                              );
+                              setAppAudioVolume(sess.pid, val);
+                            }}
+                            className="topbar-slider"
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -849,7 +1284,7 @@ export function TopBar() {
                 <span>{status.wifiSignal !== null ? `${status.wifiSignal}%` : "—"}</span>
               </div>
               <div className="topbar-popover__meta">
-                {status.wifiSsid ?? "Tidak terhubung ke Wi-Fi"}
+                {status.wifiSsid ?? t.wifiNotConnected}
               </div>
               <div className="topbar-popover__sep" />
               <button
@@ -857,7 +1292,7 @@ export function TopBar() {
                 className="topbar-popover__item"
                 onClick={() => runAndClose(() => launchDockApp("wifi-settings"))}
               >
-                Network Settings...
+                {t.networkSettings}
               </button>
             </div>
           )}
@@ -878,9 +1313,9 @@ export function TopBar() {
                     {status.wifiSsid ? <Wifi size={15} /> : <WifiOff size={15} />}
                   </span>
                   <span className="topbar-control__info">
-                    <span className="topbar-control__name">Wi-Fi</span>
+                    <span className="topbar-control__name">{t.wifi}</span>
                     <span className="topbar-control__sub">
-                      {status.wifiSsid ?? "Disconnected"}
+                      {status.wifiSsid ?? t.disconnected}
                     </span>
                   </span>
                 </button>
@@ -894,8 +1329,8 @@ export function TopBar() {
                     <Bluetooth size={15} />
                   </span>
                   <span className="topbar-control__info">
-                    <span className="topbar-control__name">Bluetooth</span>
-                    <span className="topbar-control__sub">Settings</span>
+                    <span className="topbar-control__name">{t.bluetooth}</span>
+                    <span className="topbar-control__sub">{t.openSettings}</span>
                   </span>
                 </button>
 
@@ -908,8 +1343,8 @@ export function TopBar() {
                     <PanelBottom size={15} />
                   </span>
                   <span className="topbar-control__info">
-                    <span className="topbar-control__name">Auto-Hide</span>
-                    <span className="topbar-control__sub">{autohide ? "On" : "Off"}</span>
+                    <span className="topbar-control__name">{t.autoHide}</span>
+                    <span className="topbar-control__sub">{autohide ? t.on : t.off}</span>
                   </span>
                 </button>
 
@@ -922,17 +1357,61 @@ export function TopBar() {
                     <Rocket size={15} />
                   </span>
                   <span className="topbar-control__info">
-                    <span className="topbar-control__name">Startup</span>
-                    <span className="topbar-control__sub">{autostart ? "Enabled" : "Off"}</span>
+                    <span className="topbar-control__name">{t.startup}</span>
+                    <span className="topbar-control__sub">{autostart ? t.enabled : t.off}</span>
                   </span>
                 </button>
               </div>
 
               <div className="topbar-control__card">
                 <div className="topbar-control__card-head">
-                  <span>Sound</span>
+                  <span>{t.workspaceMode}</span>
                   <span className="topbar-control__sub">
-                    {status.muted ? "Muted" : `${status.volumePercent}%`}
+                    {workspaceMode === "default"
+                      ? t.modeDefault
+                      : workspaceMode === "work"
+                        ? t.modeWork
+                        : workspaceMode === "gaming"
+                          ? t.modeGaming
+                          : t.modeStudy}
+                  </span>
+                </div>
+                <div className="topbar-modes">
+                  {(
+                    [
+                      { id: "default" as WorkspaceMode, label: t.modeDefault, icon: <Sparkles size={13} /> },
+                      { id: "work" as WorkspaceMode, label: t.modeWork, icon: <Briefcase size={13} /> },
+                      { id: "gaming" as WorkspaceMode, label: t.modeGaming, icon: <Gamepad2 size={13} /> },
+                      { id: "study" as WorkspaceMode, label: t.modeStudy, icon: <GraduationCap size={13} /> },
+                    ] as const
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      className={`topbar-mode-btn${workspaceMode === m.id ? " is-active" : ""}`}
+                      onClick={() => applyWorkspaceMode(m.id)}
+                    >
+                      {m.icon}
+                      <span>{m.label}</span>
+                    </button>
+                  ))}
+                </div>
+                <div className="topbar-modes__desc">
+                  {workspaceMode === "default"
+                    ? t.modeDefaultDesc
+                    : workspaceMode === "work"
+                      ? t.modeWorkDesc
+                      : workspaceMode === "gaming"
+                        ? t.modeGamingDesc
+                        : t.modeStudyDesc}
+                </div>
+              </div>
+
+              <div className="topbar-control__card">
+                <div className="topbar-control__card-head">
+                  <span>{t.sound}</span>
+                  <span className="topbar-control__sub">
+                    {status.muted ? t.muted : `${status.volumePercent}%`}
                   </span>
                 </div>
                 <div className="topbar-popover__slider-row">
@@ -978,7 +1457,7 @@ export function TopBar() {
               {brightness !== null && (
                 <div className="topbar-control__section">
                   <div className="topbar-control__label">
-                    <span>Display</span>
+                    <span>{t.display}</span>
                     <span>{brightness}%</span>
                   </div>
                   <div className="topbar-volume-row">
@@ -988,7 +1467,7 @@ export function TopBar() {
                       min={0}
                       max={100}
                       value={brightness}
-                      aria-label="Kecerahan Layar"
+                      aria-label={t.displayBrightnessAria}
                       className="topbar-slider"
                       onChange={(e) => {
                         const val = Number(e.target.value);
@@ -1007,7 +1486,7 @@ export function TopBar() {
                   onClick={() => runAndClose(() => launchDockApp("display-settings"))}
                 >
                   <Monitor size={13} />
-                  <span>Display</span>
+                  <span>{t.display}</span>
                 </button>
                 <button
                   type="button"
@@ -1015,7 +1494,7 @@ export function TopBar() {
                   onClick={() => runAndClose(() => launchDockApp("settings"))}
                 >
                   <Settings size={13} />
-                  <span>Settings</span>
+                  <span>{t.openSettings}</span>
                 </button>
                 <button
                   type="button"
@@ -1023,7 +1502,7 @@ export function TopBar() {
                   onClick={() => runAndClose(() => launchDockApp("lock"))}
                 >
                   <Lock size={13} />
-                  <span>Lock</span>
+                  <span>{t.lockShort}</span>
                 </button>
               </div>
             </div>
@@ -1031,6 +1510,10 @@ export function TopBar() {
 
           {openPanel === "spotlight" && (() => {
             const mathVal = evalQuickMath(spotQuery);
+            const colorInfo = evalColorPreview(spotQuery);
+            const unitInfo = evalUnitConvert(spotQuery);
+            const qLow = spotQuery.trim().toLowerCase();
+            const showClip = qLow === "clip" || qLow.startsWith("clip ") || qLow === "clipboard";
             return (
               <div
                 className="topbar-popover topbar-popover--center topbar-spotlight"
@@ -1042,7 +1525,7 @@ export function TopBar() {
                     type="text"
                     autoFocus
                     className="topbar-spotlight__input"
-                    placeholder="Cari aplikasi atau hitung (mis. 250*1.11)..."
+                    placeholder={t.spotlightPlaceholder}
                     value={spotQuery}
                     onChange={(e) => setSpotQuery(e.target.value)}
                     onKeyDown={(e) => {
@@ -1069,9 +1552,88 @@ export function TopBar() {
                   </div>
                 )}
 
+
+                {colorInfo && (
+                  <div className="topbar-spotlight__color">
+                    <span
+                      className="topbar-spotlight__swatch"
+                      style={{ backgroundColor: colorInfo.hex }}
+                      aria-hidden="true"
+                    />
+                    <div className="topbar-spotlight__color-meta">
+                      <button
+                        type="button"
+                        className="topbar-spotlight__chip"
+                        onClick={() => copyTextQuick(colorInfo.hex, "hex")}
+                      >
+                        {spotCopied === "hex" ? t.quickNoteCopied : colorInfo.hex}
+                      </button>
+                      <button
+                        type="button"
+                        className="topbar-spotlight__chip"
+                        onClick={() => copyTextQuick(colorInfo.rgb, "rgb")}
+                      >
+                        {spotCopied === "rgb" ? t.quickNoteCopied : colorInfo.rgb}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {unitInfo && (
+                  <button
+                    type="button"
+                    className="topbar-spotlight__math topbar-spotlight__unit"
+                    onClick={() => copyTextQuick(unitInfo.result, "unit")}
+                  >
+                    <span className="topbar-spotlight__math-expr">{unitInfo.expr}</span>
+                    <strong className="topbar-spotlight__math-val">
+                      {spotCopied === "unit" ? t.quickNoteCopied : unitInfo.result}
+                    </strong>
+                  </button>
+                )}
+
+                {showClip && (
+                  <div className="topbar-spotlight__clip">
+                    <div className="topbar-spotlight__clip-head">
+                      <span className="topbar-spotlight__clip-title">
+                        <Clipboard size={13} />
+                        {t.spotlightClipTitle}
+                      </span>
+                      <div className="topbar-spotlight__clip-actions">
+                        <button
+                          type="button"
+                          className="topbar-spotlight__chip"
+                          onClick={readClipboardPreview}
+                        >
+                          {t.spotlightClipRead}
+                        </button>
+                        <button
+                          type="button"
+                          className="topbar-spotlight__chip is-primary"
+                          onClick={() => {
+                            setOpenPanel(null);
+                            openClipboardHistory();
+                          }}
+                        >
+                          {t.spotlightClipOpen}
+                        </button>
+                      </div>
+                    </div>
+                    {clipPreview && (
+                      <div className="topbar-spotlight__clip-preview">{clipPreview}</div>
+                    )}
+                    {clipStatus === "empty" && (
+                      <div className="topbar-spotlight__clip-hint">{t.spotlightClipEmpty}</div>
+                    )}
+                    {clipStatus === "blocked" && (
+                      <div className="topbar-spotlight__clip-hint">{t.spotlightClipBlocked}</div>
+                    )}
+                  </div>
+                )}
+
                 <div className="topbar-spotlight__list">
                   {spotResults.length === 0 ? (
-                    <div className="topbar-tray__empty">Tidak ada aplikasi cocok</div>
+                    <div className="topbar-tray__empty">{t.spotlightNoMatch}</div>
                   ) : (
                     spotResults.map((app, idx) => (
                       <button
@@ -1094,475 +1656,209 @@ export function TopBar() {
             );
           })()}
 
-          {openPanel === "settings" && (
+          {openPanel === "note" && (
             <div
-              className="topbar-popover topbar-popover--right topbar-settings"
-              style={rightPopoverStyle(318)}
+              className="topbar-popover topbar-popover--right topbar-note"
+              style={rightPopoverStyle(286)}
               onClick={(e) => e.stopPropagation()}
             >
               <div className="topbar-popover__header">
-                <span>Pavilion Settings</span>
-                <div className="topbar-settings__tabs" role="tablist">
+                <span>{t.quickNoteTitle}</span>
+                <div className="topbar-note__actions">
                   <button
                     type="button"
-                    role="tab"
-                    aria-selected={settingsTab === "general"}
-                    className={`topbar-settings__tab${settingsTab === "general" ? " is-active" : ""}`}
-                    onClick={() => setSettingsTab("general")}
+                    className="topbar-note__btn"
+                    title={t.quickNoteCopy}
+                    disabled={!quickNote}
+                    onClick={() => {
+                      if (!quickNote || !navigator.clipboard?.writeText) return;
+                      void navigator.clipboard.writeText(quickNote).then(() => {
+                        setNoteCopied(true);
+                        window.setTimeout(() => setNoteCopied(false), 1200);
+                      }).catch(() => {});
+                    }}
                   >
-                    General
+                    {noteCopied ? <Check size={12} /> : <Copy size={12} />}
+                    <span>{noteCopied ? t.quickNoteCopied : t.quickNoteCopy}</span>
                   </button>
                   <button
                     type="button"
-                    role="tab"
-                    aria-selected={settingsTab === "appearance"}
-                    className={`topbar-settings__tab${settingsTab === "appearance" ? " is-active" : ""}`}
-                    onClick={() => setSettingsTab("appearance")}
+                    className="topbar-note__btn"
+                    title={t.quickNoteClear}
+                    disabled={!quickNote}
+                    onClick={() => handleNoteChange("")}
                   >
-                    Tampilan
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={settingsTab === "system"}
-                    className={`topbar-settings__tab${settingsTab === "system" ? " is-active" : ""}`}
-                    onClick={() => setSettingsTab("system")}
-                  >
-                    System
+                    <Trash2 size={12} />
+                    <span>{t.quickNoteClear}</span>
                   </button>
                 </div>
               </div>
+              <textarea
+                className="topbar-note__input"
+                autoFocus
+                rows={7}
+                placeholder={t.quickNotePlaceholder}
+                value={quickNote}
+                onChange={(e) => handleNoteChange(e.target.value)}
+              />
+            </div>
+          )}
 
-              {settingsTab === "general" && (
-                <div className="topbar-settings__list">
-                  <label className="topbar-settings__row">
-                    <div className="topbar-settings__info">
-                      <span className="topbar-settings__label">Auto-Hide Dock</span>
-                      <span className="topbar-settings__desc">Sembunyikan Dock otomatis</span>
-                    </div>
+          {openPanel === "focus" && (
+            <div
+              className="topbar-popover topbar-popover--right topbar-focus"
+              style={rightPopoverStyle(274)}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="topbar-popover__header">
+                <span>{t.focus}</span>
+                <span className="topbar-monitor__sub">{t.completedCount(focus.sessions)}</span>
+              </div>
+
+              <div className="topbar-focus__tabs">
+                {(["pomodoro", "timer", "stopwatch"] as const).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={`topbar-focus__tab${focus.mode === m ? " is-active" : ""}`}
+                    onClick={() => focus.switchMode(m)}
+                  >
+                    {m === "pomodoro" ? t.pomodoro : m === "timer" ? t.timer : t.stopwatch}
+                  </button>
+                ))}
+              </div>
+
+              {focus.mode === "pomodoro" && (
+                <div className="topbar-focus__phases">
+                  {(["focus", "short", "long"] as const).map((ph) => (
                     <button
+                      key={ph}
                       type="button"
-                      role="switch"
-                      aria-checked={autohide}
-                      className={`topbar-settings__switch${autohide ? " is-on" : ""}`}
-                      onClick={toggleAutohide}
+                      className={`topbar-focus__chip${focus.phase === ph ? " is-active" : ""}`}
+                      onClick={() => focus.selectPhase(ph)}
                     >
-                      <span className="topbar-settings__thumb" />
+                      {ph === "focus"
+                        ? `${t.phaseFocus} ${focus.cfg.focusMin}${t.minutesShort}`
+                        : ph === "short"
+                          ? `${t.phaseShort} ${focus.cfg.shortMin}${t.minutesShort}`
+                          : `${t.phaseLong} ${focus.cfg.longMin}${t.minutesShort}`}
                     </button>
-                  </label>
-
-                  <label className="topbar-settings__row">
-                    <div className="topbar-settings__info">
-                      <span className="topbar-settings__label">Dock Magnification</span>
-                      <span className="topbar-settings__desc">Efek gelombang saat hover</span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={prefs.dockMagnification}
-                      className={`topbar-settings__switch${prefs.dockMagnification ? " is-on" : ""}`}
-                      onClick={() => updatePrefs({ dockMagnification: !prefs.dockMagnification })}
-                    >
-                      <span className="topbar-settings__thumb" />
-                    </button>
-                  </label>
-
-                  <div className="topbar-settings__row">
-                    <div className="topbar-settings__info">
-                      <span className="topbar-settings__label">Ukuran Ikon Dock</span>
-                      <span className="topbar-settings__desc">Kecil, normal, atau besar</span>
-                    </div>
-                    <div className="topbar-settings__seg">
-                      {(
-                        [
-                          ["compact", "S"],
-                          ["normal", "M"],
-                          ["large", "L"],
-                        ] as const
-                      ).map(([sizeKey, label]) => (
-                        <button
-                          key={sizeKey}
-                          type="button"
-                          className={`topbar-settings__seg-btn${
-                            prefs.dockSize === sizeKey ? " is-active" : ""
-                          }`}
-                          onClick={() => updatePrefs({ dockSize: sizeKey })}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <label className="topbar-settings__row">
-                    <div className="topbar-settings__info">
-                      <span className="topbar-settings__label">Animasi Genie</span>
-                      <span className="topbar-settings__desc">Efek minimize ala macOS</span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={prefs.genieEnabled}
-                      className={`topbar-settings__switch${prefs.genieEnabled ? " is-on" : ""}`}
-                      onClick={() => updatePrefs({ genieEnabled: !prefs.genieEnabled })}
-                    >
-                      <span className="topbar-settings__thumb" />
-                    </button>
-                  </label>
-
-                  <label className="topbar-settings__row">
-                    <div className="topbar-settings__info">
-                      <span className="topbar-settings__label">Mulai saat Login</span>
-                      <span className="topbar-settings__desc">Jalankan otomatis di Windows</span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={autostart}
-                      className={`topbar-settings__switch${autostart ? " is-on" : ""}`}
-                      onClick={toggleAutostart}
-                    >
-                      <span className="topbar-settings__thumb" />
-                    </button>
-                  </label>
+                  ))}
                 </div>
               )}
 
-              {settingsTab === "appearance" && (
-                <div className="topbar-settings__list topbar-settings__list--scroll">
-                  <div className="topbar-settings__row">
-                    <div className="topbar-settings__info">
-                      <span className="topbar-settings__label">Tema</span>
-                      <span className="topbar-settings__desc">Tampilan Top Bar & Dock</span>
-                    </div>
-                    <div className="topbar-settings__seg">
-                      {(
-                        [
-                          ["dark", "Dark"],
-                          ["glass", "Glass"],
-                          ["light", "Light"],
-                        ] as const
-                      ).map(([themeKey, label]) => (
-                        <button
-                          key={themeKey}
-                          type="button"
-                          className={`topbar-settings__seg-btn topbar-settings__seg-btn--wide${
-                            prefs.theme === themeKey ? " is-active" : ""
-                          }`}
-                          onClick={() => updatePrefs({ theme: themeKey })}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="topbar-settings__row">
-                    <div className="topbar-settings__info">
-                      <span className="topbar-settings__label">Warna Aksen</span>
-                    </div>
-                    <div className="topbar-settings__swatches">
-                      {PAVILION_ACCENTS.map((item) => (
-                        <button
-                          key={item.id}
-                          type="button"
-                          title={item.label}
-                          aria-label={item.label}
-                          className={`topbar-settings__swatch${
-                            prefs.accent === item.value ? " is-active" : ""
-                          }`}
-                          style={{ background: item.value }}
-                          onClick={() => updatePrefs({ accent: item.value })}
-                        />
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="topbar-settings__row topbar-settings__row--col">
-                    <div className="topbar-settings__slider-head">
-                      <span className="topbar-settings__label">Transparansi</span>
-                      <span className="topbar-settings__desc">{prefs.opacity}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={65}
-                      max={100}
-                      value={prefs.opacity}
-                      className="topbar-settings__range"
-                      onChange={(e) => updatePrefs({ opacity: Number(e.target.value) })}
-                    />
-                  </div>
-
-                  <div className="topbar-settings__row">
-                    <div className="topbar-settings__info">
-                      <span className="topbar-settings__label">Gaya Dock</span>
-                    </div>
-                    <div className="topbar-settings__seg">
-                      {(
-                        [
-                          ["rounded", "Round"],
-                          ["pill", "Pill"],
-                          ["minimal", "Sharp"],
-                        ] as const
-                      ).map(([styleKey, label]) => (
-                        <button
-                          key={styleKey}
-                          type="button"
-                          className={`topbar-settings__seg-btn topbar-settings__seg-btn--wide${
-                            prefs.dockStyle === styleKey ? " is-active" : ""
-                          }`}
-                          onClick={() => updatePrefs({ dockStyle: styleKey })}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <label className="topbar-settings__row">
-                    <div className="topbar-settings__info">
-                      <span className="topbar-settings__label">Format Jam 24 Jam</span>
-                    </div>
+              {focus.mode === "timer" && (
+                <div className="topbar-focus__presets">
+                  {[5, 10, 15, 30, 45, 60].map((min) => (
                     <button
+                      key={min}
                       type="button"
-                      role="switch"
-                      aria-checked={prefs.clock24h}
-                      className={`topbar-settings__switch${prefs.clock24h ? " is-on" : ""}`}
-                      onClick={() => updatePrefs({ clock24h: !prefs.clock24h })}
+                      className={`topbar-focus__chip${focus.cfg.timerMin === min ? " is-active" : ""}`}
+                      onClick={() => focus.setTimerPreset(min)}
                     >
-                      <span className="topbar-settings__thumb" />
+                      {min}{t.minutesShort}
                     </button>
-                  </label>
-
-                  <label className="topbar-settings__row">
-                    <div className="topbar-settings__info">
-                      <span className="topbar-settings__label">Tampilkan Tanggal</span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={prefs.showDate}
-                      className={`topbar-settings__switch${prefs.showDate ? " is-on" : ""}`}
-                      onClick={() => updatePrefs({ showDate: !prefs.showDate })}
-                    >
-                      <span className="topbar-settings__thumb" />
-                    </button>
-                  </label>
-
-                  <label className="topbar-settings__row">
-                    <div className="topbar-settings__info">
-                      <span className="topbar-settings__label">Speed Jaringan</span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={prefs.showNetworkSpeed}
-                      className={`topbar-settings__switch${prefs.showNetworkSpeed ? " is-on" : ""}`}
-                      onClick={() => updatePrefs({ showNetworkSpeed: !prefs.showNetworkSpeed })}
-                    >
-                      <span className="topbar-settings__thumb" />
-                    </button>
-                  </label>
-
-                  <label className="topbar-settings__row">
-                    <div className="topbar-settings__info">
-                      <span className="topbar-settings__label">Mode Hemat (Reduce Motion)</span>
-                      <span className="topbar-settings__desc">Matikan blur & transisi</span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={prefs.reduceMotion}
-                      className={`topbar-settings__switch${prefs.reduceMotion ? " is-on" : ""}`}
-                      onClick={() => updatePrefs({ reduceMotion: !prefs.reduceMotion })}
-                    >
-                      <span className="topbar-settings__thumb" />
-                    </button>
-                  </label>
+                  ))}
                 </div>
               )}
 
-              {settingsTab === "system" && (
-                <div className="topbar-settings__list topbar-settings__list--scroll">
-                  <label className="topbar-settings__row">
-                    <div className="topbar-settings__info">
-                      <span className="topbar-settings__label">Sembunyikan Taskbar Windows</span>
-                      <span className="topbar-settings__desc">Matikan untuk memulihkan taskbar asli</span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={taskbarHidden}
-                      className={`topbar-settings__switch${taskbarHidden ? " is-on" : ""}`}
-                      onClick={() => {
-                        const next = !taskbarHidden;
-                        setTaskbarHiddenState(next);
-                        void setTaskbarHidden(next).then(setTaskbarHiddenState);
-                      }}
-                    >
-                      <span className="topbar-settings__thumb" />
-                    </button>
-                  </label>
-
-                  <div className="topbar-settings__row">
-                    <div className="topbar-settings__info">
-                      <span className="topbar-settings__label">Kecepatan Genie</span>
-                      <span className="topbar-settings__desc">Durasi animasi minimize</span>
-                    </div>
-                    <div className="topbar-settings__seg">
-                      {(
-                        [
-                          [280, "Cepat"],
-                          [410, "Normal"],
-                          [550, "Halus"],
-                        ] as const
-                      ).map(([ms, label]) => (
-                        <button
-                          key={ms}
-                          type="button"
-                          className={`topbar-settings__seg-btn topbar-settings__seg-btn--wide${
-                            prefs.genieDurationMs === ms ? " is-active" : ""
-                          }`}
-                          onClick={() => updatePrefs({ genieDurationMs: ms })}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="topbar-settings__row">
-                    <div className="topbar-settings__info">
-                      <span className="topbar-settings__label">Delay Muncul Dock</span>
-                      <span className="topbar-settings__desc">Saat kursor menyentuh tepi bawah</span>
-                    </div>
-                    <div className="topbar-settings__seg">
-                      {(
-                        [
-                          [0, "Instan"],
-                          [150, "150ms"],
-                        ] as const
-                      ).map(([ms, label]) => (
-                        <button
-                          key={ms}
-                          type="button"
-                          className={`topbar-settings__seg-btn topbar-settings__seg-btn--wide${
-                            prefs.dockShowDelayMs === ms ? " is-active" : ""
-                          }`}
-                          onClick={() => updatePrefs({ dockShowDelayMs: ms })}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <label className="topbar-settings__row">
-                    <div className="topbar-settings__info">
-                      <span className="topbar-settings__label">Now Playing di Top Bar</span>
-                      <span className="topbar-settings__desc">Tampilkan kontrol lagu di tengah</span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={prefs.showNowPlaying}
-                      className={`topbar-settings__switch${prefs.showNowPlaying ? " is-on" : ""}`}
-                      onClick={() => updatePrefs({ showNowPlaying: !prefs.showNowPlaying })}
-                    >
-                      <span className="topbar-settings__thumb" />
-                    </button>
-                  </label>
-
-                  <div className="topbar-settings__row topbar-settings__row--col">
-                    <div className="topbar-settings__slider-head">
-                      <span className="topbar-settings__label">Backup Pengaturan</span>
-                      <span className="topbar-settings__desc">{backupNotice ?? "JSON"}</span>
-                    </div>
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <button
-                        type="button"
-                        className="topbar-settings__action"
-                        onClick={() => {
-                          const blob = new Blob([JSON.stringify(prefs, null, 2)], {
-                            type: "application/json",
-                          });
-                          const url = URL.createObjectURL(blob);
-                          const a = document.createElement("a");
-                          a.href = url;
-                          a.download = "pavilion-settings.json";
-                          a.click();
-                          URL.revokeObjectURL(url);
-                          setBackupNotice("Tersimpan");
-                          window.setTimeout(() => setBackupNotice(null), 2000);
-                        }}
-                      >
-                        Export
-                      </button>
-                      <button
-                        type="button"
-                        className="topbar-settings__action"
-                        onClick={() => {
-                          const input = document.createElement("input");
-                          input.type = "file";
-                          input.accept = "application/json,.json";
-                          input.onchange = () => {
-                            const file = input.files?.[0];
-                            if (!file) return;
-                            void file.text().then((txt) => {
-                              try {
-                                const parsed = JSON.parse(txt) as Partial<typeof prefs>;
-                                updatePrefs(parsed);
-                                setBackupNotice("Dimuat");
-                              } catch {
-                                setBackupNotice("File tidak valid");
-                              }
-                              window.setTimeout(() => setBackupNotice(null), 2200);
-                            });
-                          };
-                          input.click();
-                        }}
-                      >
-                        Import
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="topbar-settings__row">
-                    <div className="topbar-settings__info">
-                      <span className="topbar-settings__label">Pavilion Space</span>
-                      <span className="topbar-settings__desc">Desktop Shell v0.1.0</span>
-                    </div>
-                    <button
-                      type="button"
-                      className="topbar-settings__action"
-                      style={{ flex: "none", padding: "5px 10px" }}
-                      onClick={restartPavilion}
-                    >
-                      Restart
-                    </button>
-                  </div>
+              <div className="topbar-focus__display">
+                <div className="topbar-focus__clock">{formatTimerClock(focus.displaySec)}</div>
+                <div className="topbar-focus__sub">
+                  {focus.mode === "pomodoro"
+                    ? focus.phase === "focus"
+                      ? t.sessionFocus
+                      : focus.phase === "short"
+                        ? t.sessionShort
+                        : t.sessionLong
+                    : focus.mode === "timer"
+                      ? t.timer
+                      : t.stopwatch}
                 </div>
-              )}
+              </div>
 
-              <div className="topbar-settings__footer">
+              <div className="topbar-focus__actions">
                 <button
                   type="button"
-                  className="topbar-settings__action"
-                  onClick={() => {
-                    resetPrefs();
-                    if (!autohide) toggleAutohide();
-                  }}
+                  className={`topbar-focus__btn is-primary${focus.running ? " is-running" : ""}`}
+                  onClick={focus.toggleRun}
                 >
-                  Reset Default
+                  {focus.running ? <Pause size={13} /> : <Play size={13} />}
+                  <span>{focus.running ? t.pause : t.start}</span>
                 </button>
+                {focus.mode === "stopwatch" && (
+                  <button
+                    type="button"
+                    className="topbar-focus__btn"
+                    onClick={focus.addLap}
+                    disabled={!focus.running}
+                  >
+                    <Flag size={13} />
+                    <span>{t.lap}</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="topbar-settings__action is-danger"
-                  onClick={quitPavilion}
+                  className="topbar-focus__btn"
+                  onClick={focus.resetCurrent}
+                  title={t.reset}
                 >
-                  Keluar Pavilion
+                  <RotateCcw size={13} />
+                  <span>{t.reset}</span>
                 </button>
               </div>
+
+              {focus.mode === "stopwatch" && focus.laps.length > 0 && (
+                <div className="topbar-focus__laps">
+                  {focus.laps.slice(0, 4).map((sec, i) => (
+                    <div key={`${sec}-${i}`} className="topbar-focus__lap">
+                      <span>#{focus.laps.length - i}</span>
+                      <span>{formatTimerClock(sec)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="topbar-popover__sep" />
+
+              <div className="topbar-focus__ambient-head">
+                <span>{t.ambientTitle}</span>
+                <button
+                  type="button"
+                  className={`topbar-focus__auto${focus.cfg.autoAmbient ? " is-on" : ""}`}
+                  onClick={focus.toggleAutoAmbient}
+                >
+                  {t.autoFocus}
+                </button>
+              </div>
+
+              <div className="topbar-focus__sounds">
+                {AMBIENT_SOUNDS.map((snd) => (
+                  <button
+                    key={snd.id}
+                    type="button"
+                    className={`topbar-focus__sound${focus.cfg.ambientSound === snd.id ? " is-active" : ""}`}
+                    onClick={() => focus.selectAmbient(snd.id)}
+                  >
+                    {ambientLabel(snd.id)}
+                  </button>
+                ))}
+              </div>
+
+              {focus.cfg.ambientSound !== "off" && (
+                <div className="topbar-focus__vol">
+                  <span>{t.volShort}</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={focus.cfg.ambientVolume}
+                    onChange={(e) => focus.setAmbientVolume(Number(e.target.value))}
+                    className="topbar-slider"
+                  />
+                  <span>{focus.cfg.ambientVolume}%</span>
+                </div>
+              )}
             </div>
           )}
 
@@ -1573,16 +1869,16 @@ export function TopBar() {
               onClick={(e) => e.stopPropagation()}
             >
               <div className="topbar-popover__header">
-                <span>System Tray</span>
+                <span>{t.systemTray}</span>
                 <span className="topbar-monitor__sub">
-                  {trayLoading ? "Loading..." : `${trayItems.length} apps`}
+                  {trayLoading ? t.loading : t.appsCount(trayItems.length)}
                 </span>
               </div>
 
               {trayLoading ? (
-                <div className="topbar-tray__empty">Memindai aplikasi latar belakang...</div>
+                <div className="topbar-tray__empty">{t.trayScanning}</div>
               ) : trayItems.length === 0 ? (
-                <div className="topbar-tray__empty">Tidak ada ikon tray aktif</div>
+                <div className="topbar-tray__empty">{t.trayEmpty}</div>
               ) : (
                 <div className="topbar-tray__grid">
                   {trayItems.map((item) => (
@@ -1590,7 +1886,7 @@ export function TopBar() {
                       key={item.id}
                       type="button"
                       className={`topbar-tray__tile${selectedTray?.id === item.id ? " is-selected" : ""}`}
-                      title={`${item.label} (Klik kiri: Buka • Klik kanan: Opsi)`}
+                      title={t.trayTileHint(item.label)}
                       onMouseEnter={() => setHoveredTray(item.label)}
                       onMouseLeave={() => setHoveredTray(null)}
                       onClick={() => {
@@ -1629,7 +1925,7 @@ export function TopBar() {
                         void activateTrayItem(target.pid, target.exePath);
                       }}
                     >
-                      Open
+                      {t.trayOpen}
                     </button>
                     <button
                       type="button"
@@ -1644,7 +1940,7 @@ export function TopBar() {
                         });
                       }}
                     >
-                      Quit
+                      {t.trayQuit}
                     </button>
                   </div>
                 </div>
@@ -1652,18 +1948,18 @@ export function TopBar() {
 
               <div className="topbar-tray__footer">
                 <span className="topbar-tray__hover" title={hoveredTray ?? ""}>
-                  {hoveredTray ?? "Klik kanan ikon untuk Quit"}
+                  {hoveredTray ?? t.trayHoverHint}
                 </span>
                 <button
                   type="button"
                   className="topbar-tray__native-btn"
-                  title="Buka System Tray bawaan Windows (USB Eject, dll.)"
+                  title={t.winTrayTooltip}
                   onClick={() => {
                     setOpenPanel(null);
                     openNativeTray();
                   }}
                 >
-                  Win Tray
+                  {t.winTray}
                 </button>
               </div>
             </div>
@@ -1679,7 +1975,7 @@ export function TopBar() {
                 <button
                   type="button"
                   className="topbar-popover__mini-btn"
-                  aria-label="Bulan sebelumnya"
+                  aria-label={t.prevMonth}
                   onClick={() => shiftMonth(-1)}
                 >
                   <ChevronLeft size={14} strokeWidth={2.2} />
@@ -1687,7 +1983,7 @@ export function TopBar() {
                 <button
                   type="button"
                   className="topbar-calendar__title"
-                  title="Kembali ke hari ini"
+                  title={t.backToToday}
                   onClick={resetToToday}
                 >
                   {calendarLabel}
@@ -1695,7 +1991,7 @@ export function TopBar() {
                 <button
                   type="button"
                   className="topbar-popover__mini-btn"
-                  aria-label="Bulan berikutnya"
+                  aria-label={t.nextMonth}
                   onClick={() => shiftMonth(1)}
                 >
                   <ChevronRight size={14} strokeWidth={2.2} />
@@ -1703,7 +1999,7 @@ export function TopBar() {
               </div>
 
               <div className="topbar-calendar__grid">
-                {WEEKDAYS.map((wd) => (
+                {t.weekdays.map((wd) => (
                   <span key={wd} className="topbar-calendar__wd">
                     {wd}
                   </span>

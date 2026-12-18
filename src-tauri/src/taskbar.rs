@@ -27,7 +27,11 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    keybd_event, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_MENU,
 };
 use windows_sys::Win32::UI::Shell::{
     SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
@@ -35,9 +39,10 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, EnumChildWindows, EnumWindows, GetForegroundWindow, GetIconInfo, GetWindow,
     GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetForegroundWindow,
+    AllowSetForegroundWindow, BringWindowToTop, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetForegroundWindow, ASFW_ANY,
     SetLayeredWindowAttributes, SetWindowLongW, SetWindowPlacement, SetWindowPos, ShowWindow,
-    GWL_EXSTYLE, GW_OWNER, ICONINFO, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
+    PostMessageW, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, ICONINFO, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, WM_CLOSE, WS_CAPTION,
     SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
     WINDOWPLACEMENT, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
 };
@@ -104,6 +109,29 @@ impl Drop for AnimatingGuard {
             }
         }
     }
+}
+
+static LAST_DOCK_HWNDS: OnceLock<Mutex<Vec<Option<isize>>>> = OnceLock::new();
+
+/// Computes the exact physical screen (x, y) of a window's icon slot in the Dock
+/// using the cached Dock order + pill bounds (zero Win32 syscalls, <1us latency).
+pub fn dock_icon_point_for_hwnd(raw_hwnd: isize) -> (i32, i32) {
+    let (default_x, default_y) = crate::shell::dock_center_point();
+    let Some((pill_l, pill_r)) = crate::shell::dock_pill_bounds() else {
+        return (default_x, default_y);
+    };
+    let cache = LAST_DOCK_HWNDS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(hwnds) = cache.lock() {
+        if let Some(idx) = hwnds.iter().position(|h| *h == Some(raw_hwnd)) {
+            // +1 slot for the Trash icon at the right edge of the Dock pill
+            let total_slots = (hwnds.len() + 1).max(1) as f64;
+            let pill_w = (pill_r - pill_l).max(1) as f64;
+            let slot_w = pill_w / total_slots;
+            let x = pill_l + ((idx as f64 + 0.5) * slot_w).round() as i32;
+            return (x.clamp(pill_l + 20, pill_r - 20), default_y);
+        }
+    }
+    (default_x, default_y)
 }
 
 pub fn is_animating_hwnd(hwnd: isize) -> bool {
@@ -580,6 +608,12 @@ pub fn list_taskbar_items() -> Vec<TaskbarItem> {
         }
     }
 
+    let cache = LAST_DOCK_HWNDS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut hwnds) = cache.lock() {
+        hwnds.clear();
+        hwnds.extend(items.iter().map(|it| it.hwnd));
+    }
+
     items
 }
 
@@ -624,7 +658,7 @@ impl Drop for LayeredFadeGuard {
     }
 }
 
-/// Smoothly shrinks, slides, and fades a window into its dock icon (macOS Scale + Fade effect).
+/// Minimizes a window into its dock icon with 60 FPS macOS Genie warp (or instant native minimize fallback).
 fn animate_minimize(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
     let Some(_anim_guard) = AnimatingGuard::try_acquire(raw_hwnd) else {
         return;
@@ -642,119 +676,56 @@ fn animate_minimize(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
         let has_wp = GetWindowPlacement(handle, &mut wp) != 0;
 
         let mut start_rect: RECT = zeroed();
-        if GetWindowRect(handle, &mut start_rect) == 0 {
-            ShowWindow(handle, SW_MINIMIZE);
-            return;
-        }
-
+        let has_rect = GetWindowRect(handle, &mut start_rect) != 0;
         let was_maximized = IsZoomed(handle) != 0;
-        let store = SAVED_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(mut guard) = store.lock() {
-            // Prune closed windows to avoid unbounded map growth over long uptime
-            guard.retain(|&h, _| IsWindow(h as HWND) != 0);
-            guard.insert(
-                raw_hwnd,
-                SavedWindowState {
-                    rect: if was_maximized {
-                        start_rect
-                    } else if has_wp {
-                        wp.rcNormalPosition
-                    } else {
-                        start_rect
+
+        if has_rect {
+            let store = SAVED_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Ok(mut guard) = store.lock() {
+                guard.retain(|&h, _| IsWindow(h as HWND) != 0);
+                guard.insert(
+                    raw_hwnd,
+                    SavedWindowState {
+                        rect: if was_maximized {
+                            start_rect
+                        } else if has_wp {
+                            wp.rcNormalPosition
+                        } else {
+                            start_rect
+                        },
+                        was_maximized,
                     },
-                    was_maximized,
-                },
-            );
+                );
+            }
         }
 
-        let start_x = start_rect.left as f64;
-        let start_y = start_rect.top as f64;
-        let start_w = (start_rect.right - start_rect.left).max(1) as f64;
-        let start_h = (start_rect.bottom - start_rect.top).max(1) as f64;
-
-        // Try native macOS Genie funnel warp first; fallback to Scale+Fade if window is DRM/blank.
-        if let Some(snap) = if crate::genie::is_genie_enabled() { crate::genie::capture_window(raw_hwnd) } else { None } {
-            let snap_anim = snap.clone();
-            crate::genie::store_snapshot(raw_hwnd, snap);
-            crate::shell::peek_dock(900);
-            let mut wp_copy = wp;
-            crate::genie::play_genie_with_hooks(
-                &snap_anim,
-                icon_x,
-                icon_y,
-                false,
-                || unsafe {
-                    // Hide real window AFTER Frame 0 is on-screen so zero DWM animation or flicker occurs
-                    ShowWindow(handle, SW_HIDE);
-                },
-                || unsafe {
-                    ShowWindow(handle, SW_SHOWMINNOACTIVE);
-                    if has_wp {
-                        wp_copy.showCmd = SW_SHOWMINNOACTIVE as u32;
-                        SetWindowPlacement(handle, &wp_copy);
-                    }
-                },
-            );
-            return;
-        }
-
-        if was_maximized {
-            ShowWindow(handle, SW_SHOWNORMAL);
-            SetWindowPos(
-                handle,
-                std::ptr::null_mut(),
-                start_rect.left,
-                start_rect.top,
-                start_w as i32,
-                start_h as i32,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
-
-        let fade_guard = LayeredFadeGuard::begin(handle, 255);
-
-        let end_w = 110.0;
-        let end_h = 72.0;
-        let end_x = icon_x as f64 - end_w / 2.0;
-        let end_y = icon_y as f64 - end_h;
-
-        for step in 1..=ANIM_FRAMES {
-            if IsWindow(handle) == 0 {
+        // Native 60 FPS macOS Genie funnel warp (never resizes the target app window across processes)
+        if crate::genie::is_genie_enabled() {
+            if let Some(snap) = crate::genie::capture_window(raw_hwnd) {
+                let snap_anim = snap.clone();
+                crate::genie::store_snapshot(raw_hwnd, snap);
+                crate::shell::peek_dock(900);
+                crate::genie::play_genie_with_hooks(
+                    &snap_anim,
+                    icon_x,
+                    icon_y,
+                    false,
+                    || unsafe {
+                        // Minimize immediately after Frame 0 is on-screen (never leaves window stuck SW_HIDE)
+                        ShowWindow(handle, SW_SHOWMINNOACTIVE);
+                    },
+                    || {},
+                );
                 return;
             }
-            let t = step as f64 / ANIM_FRAMES as f64;
-            let eased = t * t * t; // ease-in cubic: accelerates cleanly into dock
-            let alpha = ((1.0 - t * t) * 255.0).clamp(0.0, 255.0).round() as u8;
-            let x = lerp(start_x, end_x, eased);
-            let y = lerp(start_y, end_y, eased);
-            let w = lerp(start_w, end_w, eased).max(64);
-            let h = lerp(start_h, end_h, eased).max(48);
-
-            fade_guard.set_alpha(alpha);
-            SetWindowPos(
-                handle,
-                std::ptr::null_mut(),
-                x,
-                y,
-                w,
-                h,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            thread::sleep(ANIM_FRAME_SLEEP);
         }
 
+        // Instant, zero-lag fallback when Genie is disabled or window is DRM-protected
         ShowWindow(handle, SW_MINIMIZE);
-        drop(fade_guard);
-
-        // Restore saved normal position so Windows/Alt+Tab never remembers the tiny shrunk size.
-        if has_wp {
-            wp.showCmd = SW_SHOWMINNOACTIVE as u32;
-            SetWindowPlacement(handle, &wp);
-        }
     });
 }
 
-/// Smoothly expands, lifts, and fades in a minimized window out of its dock icon.
+/// Restores a minimized window out of its dock icon with reverse Genie warp (or instant restore fallback).
 fn animate_restore(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
     let Some(_anim_guard) = AnimatingGuard::try_acquire(raw_hwnd) else {
         return;
@@ -781,91 +752,93 @@ fn animate_restore(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
             Some(state) => (state.rect, state.was_maximized),
             None if has_wp => (wp.rcNormalPosition, (wp.flags & 0x0002) != 0),
             None => {
-                ShowWindow(handle, SW_RESTORE);
-                SetForegroundWindow(handle);
+                force_foreground_window(handle);
                 return;
             }
         };
 
-        if let Some(mut snap) = if crate::genie::is_genie_enabled() { crate::genie::take_snapshot(raw_hwnd) } else { None } {
-            snap.rect = target_rect;
-            let ok = crate::genie::play_genie_with_hooks(
-                &snap,
-                icon_x,
-                icon_y,
-                true,
-                || {},
-                || unsafe {
-                    // Show real window BEFORE overlay drops so zero flicker occurs on restore
-                    if should_maximize {
-                        ShowWindow(handle, SW_MAXIMIZE);
-                    } else {
-                        ShowWindow(handle, SW_RESTORE);
-                    }
-                    SetForegroundWindow(handle);
-                },
-            );
-            if ok {
-                return;
+        if crate::genie::is_genie_enabled() {
+            if let Some(mut snap) = crate::genie::take_snapshot(raw_hwnd) {
+                snap.rect = target_rect;
+                let ok = crate::genie::play_genie_with_hooks(
+                    &snap,
+                    icon_x,
+                    icon_y,
+                    true,
+                    || {},
+                    || unsafe {
+                        if should_maximize {
+                            ShowWindow(handle, SW_MAXIMIZE);
+                        } else {
+                            ShowWindow(handle, SW_RESTORE);
+                        }
+                        force_foreground_window(handle);
+                    },
+                );
+                if ok {
+                    return;
+                }
             }
         }
 
-        let end_x = target_rect.left as f64;
-        let end_y = target_rect.top as f64;
-        let end_w = (target_rect.right - target_rect.left).max(200) as f64;
-        let end_h = (target_rect.bottom - target_rect.top).max(140) as f64;
-
-        let start_w = 110.0;
-        let start_h = 72.0;
-        let start_x = icon_x as f64 - start_w / 2.0;
-        let start_y = icon_y as f64 - start_h;
-
-        let fade_guard = LayeredFadeGuard::begin(handle, 0);
-
-        ShowWindow(handle, SW_SHOWNOACTIVATE);
-        SetWindowPos(
-            handle,
-            std::ptr::null_mut(),
-            start_x as i32,
-            start_y as i32,
-            start_w as i32,
-            start_h as i32,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-
-        for step in 1..=ANIM_FRAMES {
-            if IsWindow(handle) == 0 {
-                return;
-            }
-            let t = step as f64 / ANIM_FRAMES as f64;
-            let eased = 1.0 - (1.0 - t).powi(3); // ease-out cubic: brisk pop-out & gentle settle
-            let fade_in = 1.0 - (1.0 - t) * (1.0 - t); // ease-out quad: crisp fade-in
-            let alpha = (fade_in * 255.0).clamp(0.0, 255.0).round() as u8;
-            let x = lerp(start_x, end_x, eased);
-            let y = lerp(start_y, end_y, eased);
-            let w = lerp(start_w, end_w, eased).max(64);
-            let h = lerp(start_h, end_h, eased).max(48);
-
-            SetWindowPos(
-                handle,
-                std::ptr::null_mut(),
-                x,
-                y,
-                w,
-                h,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            fade_guard.set_alpha(alpha);
-            thread::sleep(ANIM_FRAME_SLEEP);
-        }
-
-        drop(fade_guard);
-
+        // Instant, 100%-reliable restore without slow cross-process SetWindowPos resizing
         if should_maximize {
             ShowWindow(handle, SW_MAXIMIZE);
+        } else {
+            ShowWindow(handle, SW_RESTORE);
         }
-        SetForegroundWindow(handle);
+        force_foreground_window(handle);
     });
+}
+
+/// Reliably brings any window to the foreground, bypassing Windows 10/11 Foreground Lock.
+unsafe fn force_foreground_window(handle: HWND) {
+    if IsWindow(handle) == 0 {
+        return;
+    }
+    if IsIconic(handle) != 0 {
+        ShowWindow(handle, SW_RESTORE);
+    } else if IsWindowVisible(handle) == 0 {
+        ShowWindow(handle, SW_SHOW);
+    }
+
+    AllowSetForegroundWindow(ASFW_ANY);
+
+    let fg = GetForegroundWindow();
+    if fg == handle {
+        return;
+    }
+
+    let my_tid = GetCurrentThreadId();
+    let fg_tid = if !fg.is_null() {
+        GetWindowThreadProcessId(fg, std::ptr::null_mut())
+    } else {
+        0
+    };
+    let target_tid = GetWindowThreadProcessId(handle, std::ptr::null_mut());
+
+    let attached_fg = fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, 1) != 0;
+    let attached_target = target_tid != 0
+        && target_tid != my_tid
+        && target_tid != fg_tid
+        && AttachThreadInput(my_tid, target_tid, 1) != 0;
+
+    BringWindowToTop(handle);
+    let ok = SetForegroundWindow(handle);
+    if ok == 0 && GetForegroundWindow() != handle {
+        // Harmless Alt key-up pulse unlocks foreground focus on strict Windows 11 builds
+        keybd_event(VK_MENU as u8, 0, KEYEVENTF_EXTENDEDKEY, 0);
+        keybd_event(VK_MENU as u8, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
+        BringWindowToTop(handle);
+        SetForegroundWindow(handle);
+    }
+
+    if attached_target {
+        AttachThreadInput(my_tid, target_tid, 0);
+    }
+    if attached_fg {
+        AttachThreadInput(my_tid, fg_tid, 0);
+    }
 }
 
 /// Toggle minimize/restore dengan animasi ke posisi ikon dock, fokus jendela, atau launch aplikasi.
@@ -878,24 +851,31 @@ pub fn activate_item(
     if let Some(raw_hwnd) = hwnd {
         let handle = raw_hwnd as HWND;
         unsafe {
-            if IsWindow(handle) != 0 {
-                let ix = icon_x.unwrap_or(960);
-                let iy = icon_y.unwrap_or(1040);
+            if IsWindow(handle) != 0 && (IsWindowVisible(handle) != 0 || IsIconic(handle) != 0) {
+                let (default_x, default_y) = crate::shell::dock_center_point();
+                let ix = icon_x.unwrap_or(default_x);
+                let iy = icon_y.unwrap_or(default_y);
 
                 if IsIconic(handle) != 0 {
                     animate_restore(raw_hwnd, ix, iy);
                     return Ok("restored");
                 }
 
-                if GetForegroundWindow() == handle {
+                let fg = GetForegroundWindow();
+                let mut fg_pid: u32 = 0;
+                if !fg.is_null() {
+                    GetWindowThreadProcessId(fg, &mut fg_pid);
+                }
+                let fg_is_pavilion = fg_pid != 0 && fg_pid == std::process::id();
+                let is_active = fg == handle
+                    || (fg_is_pavilion && crate::genie::last_active_hwnd() == raw_hwnd);
+
+                if is_active {
                     animate_minimize(raw_hwnd, ix, iy);
                     return Ok("minimized");
                 }
 
-                if SetForegroundWindow(handle) == 0 {
-                    ShowWindow(handle, SW_SHOW);
-                    SetForegroundWindow(handle);
-                }
+                force_foreground_window(handle);
                 return Ok("focused");
             }
         }
@@ -933,5 +913,300 @@ pub fn activate_item(
         Ok("launched")
     } else {
         Err(format!("Could not launch '{target}'"))
+    }
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Active Window Controls & Hybrid Maximized Title Bar Merge                  */
+/* -------------------------------------------------------------------------- */
+
+static MERGED_HWNDS: OnceLock<Mutex<HashMap<isize, i32>>> = OnceLock::new();
+
+fn exe_stem_for_hwnd(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        Path::new(&full)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+    }
+}
+
+fn is_tabbed_custom_titlebar_app(stem: &str) -> bool {
+    matches!(
+        stem,
+        "chrome"
+            | "msedge"
+            | "brave"
+            | "firefox"
+            | "opera"
+            | "vivaldi"
+            | "arc"
+            | "zen"
+            | "waterfox"
+            | "thorium"
+            | "floorp"
+            | "explorer"
+            | "code"
+            | "cursor"
+            | "windsurf"
+            | "discord"
+            | "spotify"
+            | "slack"
+            | "teams"
+            | "ms-teams"
+            | "windowsterminal"
+            | "wt"
+            | "notion"
+            | "figma"
+            | "afterfx"
+            | "adobe premiere pro"
+            | "photoshop"
+            | "obs64"
+    )
+}
+
+fn resolve_active_target_hwnd() -> Option<isize> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.is_null() && IsWindow(fg) != 0 {
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(fg, &mut pid);
+            if pid != 0 && pid != std::process::id() {
+                let ex = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+                if (ex & WS_EX_TOOLWINDOW) == 0 {
+                    return Some(fg as isize);
+                }
+            }
+        }
+        let last = crate::genie::last_active_hwnd();
+        if last != 0 && IsWindow(last as HWND) != 0 && IsWindowVisible(last as HWND) != 0 {
+            return Some(last);
+        }
+    }
+    None
+}
+
+pub fn control_active_window(action: &str) -> Result<(), String> {
+    let Some(raw_hwnd) = resolve_active_target_hwnd() else {
+        return Ok(());
+    };
+    let handle = raw_hwnd as HWND;
+    match action {
+        "minimize" => {
+            let (ix, iy) = dock_icon_point_for_hwnd(raw_hwnd);
+            animate_minimize(raw_hwnd, ix, iy);
+        }
+        "maximize" => unsafe {
+            if IsZoomed(handle) != 0 {
+                restore_merged_titlebar(raw_hwnd);
+                ShowWindow(handle, SW_RESTORE);
+            } else {
+                ShowWindow(handle, SW_MAXIMIZE);
+            }
+            force_foreground_window(handle);
+        },
+        "close" => unsafe {
+            restore_merged_titlebar(raw_hwnd);
+            PostMessageW(handle, WM_CLOSE, 0, 0);
+        },
+        _ => {}
+    }
+    Ok(())
+}
+
+fn restore_merged_titlebar(raw_hwnd: isize) {
+    let map = MERGED_HWNDS.get_or_init(|| Mutex::new(HashMap::new()));
+    let orig_style = map.lock().ok().and_then(|mut m| m.remove(&raw_hwnd));
+    if let Some(style) = orig_style {
+        let handle = raw_hwnd as HWND;
+        unsafe {
+            if IsWindow(handle) != 0 {
+                SetWindowLongW(handle, GWL_STYLE, style);
+                SetWindowPos(
+                    handle,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
+pub fn restore_all_merged_titlebars() {
+    let map = MERGED_HWNDS.get_or_init(|| Mutex::new(HashMap::new()));
+    let entries: Vec<(isize, i32)> = map
+        .lock()
+        .ok()
+        .map(|mut m| m.drain().collect())
+        .unwrap_or_default();
+    for (raw_hwnd, style) in entries {
+        let handle = raw_hwnd as HWND;
+        unsafe {
+            if IsWindow(handle) != 0 {
+                SetWindowLongW(handle, GWL_STYLE, style);
+                SetWindowPos(
+                    handle,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
+/// Syncs hybrid maximized titlebar behavior:
+/// - Non-tabbed Win32 maximized windows: strip WS_CAPTION while maximized (restored on un-maximize/exit).
+/// - Tabbed custom-titlebar maximized windows (Chrome/Edge/Explorer/VS Code/etc.): auto-hide Top Bar with top-edge peek.
+/// Returns (has_active_window, is_maximized).
+static EXCLUDED_TITLEBAR_APPS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+pub fn set_excluded_titlebar_apps(apps: Vec<String>) {
+    let cleaned: Vec<String> = apps
+        .into_iter()
+        .map(|s| {
+            let low = s.trim().to_ascii_lowercase();
+            low.strip_suffix(".exe").unwrap_or(&low).to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    let list = EXCLUDED_TITLEBAR_APPS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut guard) = list.lock() {
+        *guard = cleaned;
+    }
+    // Restore any already-merged window that is now excluded
+    let map = MERGED_HWNDS.get_or_init(|| Mutex::new(HashMap::new()));
+    let to_restore: Vec<isize> = map
+        .lock()
+        .ok()
+        .map(|m| {
+            m.keys()
+                .copied()
+                .filter(|&h| {
+                    let stem = exe_stem_for_hwnd(h as HWND).unwrap_or_default();
+                    is_excluded_titlebar_app(&stem)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for h in to_restore {
+        restore_merged_titlebar(h);
+    }
+}
+
+fn is_excluded_titlebar_app(stem: &str) -> bool {
+    if stem.is_empty() {
+        return false;
+    }
+    let low = stem.to_ascii_lowercase();
+    let list = EXCLUDED_TITLEBAR_APPS.get_or_init(|| Mutex::new(Vec::new()));
+    list.lock()
+        .map(|g| g.iter().any(|x| x == &low))
+        .unwrap_or(false)
+}
+
+pub fn sync_maximized_titlebar(
+    fg_hwnd: isize,
+    is_fs: bool,
+    merge_enabled: bool,
+    autohide_tabbed: bool,
+) -> (bool, bool) {
+    // Clean up any previously merged windows that are no longer maximized or valid
+    if !merge_enabled {
+        restore_all_merged_titlebars();
+    } else {
+        let map = MERGED_HWNDS.get_or_init(|| Mutex::new(HashMap::new()));
+        let stale: Vec<isize> = map
+            .lock()
+            .ok()
+            .map(|m| {
+                m.keys()
+                    .copied()
+                    .filter(|&h| unsafe {
+                        let hw = h as HWND;
+                        IsWindow(hw) == 0 || IsZoomed(hw) == 0 || IsIconic(hw) != 0
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for h in stale {
+            restore_merged_titlebar(h);
+        }
+    }
+
+    let Some(target) = resolve_active_target_hwnd() else {
+        crate::shell::set_topbar_tabbed_hide(false);
+        return (false, false);
+    };
+    let handle = target as HWND;
+
+    unsafe {
+        // Ignore Desktop ("Program Manager" / WorkerW)
+        let title_len = GetWindowTextLengthW(handle);
+        if title_len <= 0 {
+            crate::shell::set_topbar_tabbed_hide(false);
+            return (false, false);
+        }
+
+        let maximized = IsZoomed(handle) != 0 && IsIconic(handle) == 0;
+        let is_fg_target = fg_hwnd == target;
+
+        if maximized && !is_fs && is_fg_target {
+            let stem = exe_stem_for_hwnd(handle).unwrap_or_default();
+            if is_tabbed_custom_titlebar_app(&stem) {
+                crate::shell::set_topbar_tabbed_hide(autohide_tabbed);
+            } else {
+                crate::shell::set_topbar_tabbed_hide(false);
+                if merge_enabled && !is_excluded_titlebar_app(&stem) {
+                    let style = GetWindowLongW(handle, GWL_STYLE);
+                    if (style as u32 & WS_CAPTION) == WS_CAPTION {
+                        let map = MERGED_HWNDS.get_or_init(|| Mutex::new(HashMap::new()));
+                        if let Ok(mut m) = map.lock() {
+                            m.entry(target).or_insert(style);
+                        }
+                        let stripped = (style as u32 & !WS_CAPTION) as i32;
+                        SetWindowLongW(handle, GWL_STYLE, stripped);
+                        SetWindowPos(
+                            handle,
+                            std::ptr::null_mut(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+        } else if !maximized {
+            crate::shell::set_topbar_tabbed_hide(false);
+        }
+
+        (true, maximized)
     }
 }

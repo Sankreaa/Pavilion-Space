@@ -1,11 +1,10 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{c_void, OsStr};
 use std::mem::zeroed;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
@@ -16,19 +15,22 @@ use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::core::{GUID, IUnknown, Interface};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator,
+    eCapture, eConsole, eRender, AudioSessionStateExpired, IAudioSessionControl2,
+    IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+    DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{CoTaskMemFree, STGM_READ};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
-use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, CREATE_NO_WINDOW, PROCESS_QUERY_LIMITED_INFORMATION};
 
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE_NAME: &str = "PavilionSpace";
@@ -51,11 +53,20 @@ pub struct ProcessMemInfo {
 }
 
 #[derive(Serialize, Clone)]
+pub struct DiskUsageInfo {
+    pub mount: String,
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Serialize, Clone)]
 pub struct SystemMonitorStats {
     pub cpu_percent: f32,
     pub mem_used_bytes: u64,
     pub mem_total_bytes: u64,
     pub top_processes: Vec<ProcessMemInfo>,
+    pub disks: Vec<DiskUsageInfo>,
+    pub battery_life_secs: Option<u32>,
 }
 
 #[derive(Clone, Default)]
@@ -65,7 +76,6 @@ struct CachedWifi {
 }
 
 static WIFI_CACHE: OnceLock<Mutex<CachedWifi>> = OnceLock::new();
-static WIFI_REFRESHING: AtomicBool = AtomicBool::new(false);
 static SYS_MONITOR: OnceLock<Mutex<Option<(System, std::time::Instant)>>> = OnceLock::new();
 
 thread_local! {
@@ -137,32 +147,151 @@ fn read_volume() -> (u8, bool) {
     }
 }
 
-/// Refreshes Wi-Fi SSID and signal strength synchronously.
-pub fn refresh_wifi() {
-    let output = Command::new("netsh")
-        .args(["wlan", "show", "interfaces"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WlanGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
 
+#[repr(C)]
+struct WlanInterfaceInfo {
+    interface_guid: WlanGuid,
+    str_interface_description: [u16; 256],
+    is_state: u32,
+}
+
+#[repr(C)]
+struct WlanInterfaceInfoList {
+    dw_number_of_items: u32,
+    dw_index: u32,
+    interface_info: [WlanInterfaceInfo; 1],
+}
+
+#[repr(C)]
+struct Dot11Ssid {
+    u_ssid_length: u32,
+    uc_ssid: [u8; 32],
+}
+
+#[repr(C)]
+struct WlanAssociationAttributes {
+    dot11_ssid: Dot11Ssid,
+    dot11_bss_type: u32,
+    dot11_bssid: [u8; 6],
+    dot11_phy_type: u32,
+    u_dot11_phy_index: u32,
+    wlan_signal_quality: u32,
+    ul_rx_rate: u32,
+    ul_tx_rate: u32,
+}
+
+#[repr(C)]
+struct WlanConnectionAttributes {
+    is_state: u32,
+    wlan_connection_mode: u32,
+    str_profile_name: [u16; 256],
+    wlan_association_attributes: WlanAssociationAttributes,
+}
+
+type FnWlanOpenHandle = unsafe extern "system" fn(u32, *mut c_void, *mut u32, *mut *mut c_void) -> u32;
+type FnWlanCloseHandle = unsafe extern "system" fn(*mut c_void, *mut c_void) -> u32;
+type FnWlanEnumInterfaces = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut WlanInterfaceInfoList) -> u32;
+type FnWlanQueryInterface = unsafe extern "system" fn(*mut c_void, *const WlanGuid, u32, *mut c_void, *mut u32, *mut *mut c_void, *mut u32) -> u32;
+type FnWlanFreeMemory = unsafe extern "system" fn(*mut c_void);
+
+struct WlanApi {
+    open_handle: FnWlanOpenHandle,
+    close_handle: FnWlanCloseHandle,
+    enum_interfaces: FnWlanEnumInterfaces,
+    query_interface: FnWlanQueryInterface,
+    free_memory: FnWlanFreeMemory,
+}
+
+static WLAN_API: OnceLock<Option<WlanApi>> = OnceLock::new();
+
+fn load_wlan_api() -> Option<&'static WlanApi> {
+    WLAN_API
+        .get_or_init(|| unsafe {
+            let dll: Vec<u16> = OsStr::new("wlanapi.dll").encode_wide().chain(Some(0)).collect();
+            let hmod = LoadLibraryW(dll.as_ptr());
+            if hmod.is_null() {
+                return None;
+            }
+            let p_open = GetProcAddress(hmod, b"WlanOpenHandle\0".as_ptr())?;
+            let p_close = GetProcAddress(hmod, b"WlanCloseHandle\0".as_ptr())?;
+            let p_enum = GetProcAddress(hmod, b"WlanEnumInterfaces\0".as_ptr())?;
+            let p_query = GetProcAddress(hmod, b"WlanQueryInterface\0".as_ptr())?;
+            let p_free = GetProcAddress(hmod, b"WlanFreeMemory\0".as_ptr())?;
+            Some(WlanApi {
+                open_handle: std::mem::transmute(p_open),
+                close_handle: std::mem::transmute(p_close),
+                enum_interfaces: std::mem::transmute(p_enum),
+                query_interface: std::mem::transmute(p_query),
+                free_memory: std::mem::transmute(p_free),
+            })
+        })
+        .as_ref()
+}
+
+/// Refreshes Wi-Fi SSID and signal strength via native Win32 wlanapi.dll (0 child processes).
+pub fn refresh_wifi() {
     let mut ssid: Option<String> = None;
     let mut signal: Option<u8> = None;
 
-    if let Ok(out) = output {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if let Some((key, val)) = trimmed.split_once(':') {
-                let k = key.trim();
-                let v = val.trim();
-                if k.eq_ignore_ascii_case("SSID") && !v.is_empty() {
-                    ssid = Some(v.to_string());
-                } else if k.eq_ignore_ascii_case("Signal") {
-                    if let Ok(pct) = v.trim_end_matches('%').trim().parse::<u8>() {
-                        signal = Some(pct.min(100));
+    if let Some(api) = load_wlan_api() {
+        unsafe {
+            let mut negotiated: u32 = 0;
+            let mut handle: *mut c_void = std::ptr::null_mut();
+            if (api.open_handle)(2, std::ptr::null_mut(), &mut negotiated, &mut handle) == 0 && !handle.is_null() {
+                let mut list_ptr: *mut WlanInterfaceInfoList = std::ptr::null_mut();
+                if (api.enum_interfaces)(handle, std::ptr::null_mut(), &mut list_ptr) == 0 && !list_ptr.is_null() {
+                    let count = (*list_ptr).dw_number_of_items as usize;
+                    let base = (*list_ptr).interface_info.as_ptr();
+                    for i in 0..count {
+                        let info = &*base.add(i);
+                        // wlan_interface_state_connected == 1
+                        if info.is_state != 1 {
+                            continue;
+                        }
+                        let mut data_size: u32 = 0;
+                        let mut data_ptr: *mut c_void = std::ptr::null_mut();
+                        let mut opcode_type: u32 = 0;
+                        // wlan_intf_opcode_current_connection == 7
+                        if (api.query_interface)(
+                            handle,
+                            &info.interface_guid,
+                            7,
+                            std::ptr::null_mut(),
+                            &mut data_size,
+                            &mut data_ptr,
+                            &mut opcode_type,
+                        ) == 0
+                            && !data_ptr.is_null()
+                            && (data_size as usize) >= std::mem::size_of::<WlanConnectionAttributes>()
+                        {
+                            let conn = &*(data_ptr as *const WlanConnectionAttributes);
+                            let attr = &conn.wlan_association_attributes;
+                            let len = (attr.dot11_ssid.u_ssid_length as usize).min(32);
+                            if len > 0 {
+                                let name = String::from_utf8_lossy(&attr.dot11_ssid.uc_ssid[..len]).trim().to_string();
+                                if !name.is_empty() {
+                                    ssid = Some(name);
+                                }
+                            }
+                            signal = Some((attr.wlan_signal_quality.min(100)) as u8);
+                            (api.free_memory)(data_ptr);
+                            break;
+                        }
+                        if !data_ptr.is_null() {
+                            (api.free_memory)(data_ptr);
+                        }
                     }
+                    (api.free_memory)(list_ptr as *mut c_void);
                 }
+                let _ = (api.close_handle)(handle, std::ptr::null_mut());
             }
         }
     }
@@ -174,15 +303,9 @@ pub fn refresh_wifi() {
     }
 }
 
-/// Spawns a non-overlapping background thread for `netsh` so the 250ms monitor loop never stalls.
+/// Native wlanapi.dll query runs in microseconds with zero child processes or extra OS threads.
 pub fn refresh_wifi_async() {
-    if WIFI_REFRESHING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    std::thread::spawn(|| {
-        refresh_wifi();
-        WIFI_REFRESHING.store(false, Ordering::SeqCst);
-    });
+    refresh_wifi();
 }
 
 fn cached_wifi() -> (Option<String>, Option<u8>) {
@@ -321,6 +444,99 @@ fn clean_process_name(raw: &str) -> String {
     }
 }
 
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLogicalDrives() -> u32;
+    fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+    fn GetDiskFreeSpaceExW(
+        lp_directory_name: *const u16,
+        lp_free_bytes_available_to_caller: *mut u64,
+        lp_total_number_of_bytes: *mut u64,
+        lp_total_number_of_free_bytes: *mut u64,
+    ) -> i32;
+}
+
+const DRIVE_FIXED_TYPE: u32 = 3;
+
+fn read_fixed_disks() -> Vec<DiskUsageInfo> {
+    let mut out = Vec::new();
+    let mask = unsafe { GetLogicalDrives() };
+    for idx in 0..26u8 {
+        if (mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + idx) as char;
+        let root = format!("{letter}:\\");
+        let wroot = wide(&root);
+        let dtype = unsafe { GetDriveTypeW(wroot.as_ptr()) };
+        if dtype != DRIVE_FIXED_TYPE {
+            continue;
+        }
+        let mut avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wroot.as_ptr(), &mut avail, &mut total, &mut free)
+        };
+        if ok != 0 && total > 0 {
+            out.push(DiskUsageInfo {
+                mount: format!("{letter}:"),
+                used_bytes: total.saturating_sub(free),
+                total_bytes: total,
+            });
+        }
+    }
+    out
+}
+
+fn read_battery_life_secs() -> Option<u32> {
+    unsafe {
+        let mut sps: SYSTEM_POWER_STATUS = zeroed();
+        if GetSystemPowerStatus(&mut sps) == 0 {
+            return None;
+        }
+        if sps.ACLineStatus == 0 && sps.BatteryLifeTime != u32::MAX && sps.BatteryLifeTime > 0 {
+            Some(sps.BatteryLifeTime)
+        } else {
+            None
+        }
+    }
+}
+
+/// Reads the current Windows DWM AccentColor (HKCU\Software\Microsoft\Windows\DWM\AccentColor)
+/// and converts little-endian 0xAABBGGRR into a CSS #rrggbb hex string.
+pub fn get_windows_accent_color() -> Option<String> {
+    let subkey = wide("Software\\Microsoft\\Windows\\DWM");
+    let value = wide("AccentColor");
+    unsafe {
+        let mut key: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key) != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let mut val: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let mut kind: u32 = 0;
+        let status = RegQueryValueExW(
+            key,
+            value.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            (&mut val as *mut u32).cast(),
+            &mut size,
+        );
+        RegCloseKey(key);
+        if status != ERROR_SUCCESS || size < 4 {
+            return None;
+        }
+        let r = (val & 0xFF) as u8;
+        let g = ((val >> 8) & 0xFF) as u8;
+        let b = ((val >> 16) & 0xFF) as u8;
+        Some(format!("#{r:02x}{g:02x}{b:02x}"))
+    }
+}
+
 pub fn read_system_monitor() -> SystemMonitorStats {
     let cell = SYS_MONITOR.get_or_init(|| Mutex::new(None));
     let mut guard = match cell.lock() {
@@ -342,6 +558,8 @@ pub fn read_system_monitor() -> SystemMonitorStats {
             mem_used_bytes: 0,
             mem_total_bytes: 0,
             top_processes: Vec::new(),
+            disks: read_fixed_disks(),
+            battery_life_secs: read_battery_life_secs(),
         };
     };
 
@@ -380,6 +598,8 @@ pub fn read_system_monitor() -> SystemMonitorStats {
         mem_used_bytes: sys.used_memory(),
         mem_total_bytes: sys.total_memory(),
         top_processes: ranked,
+        disks: read_fixed_disks(),
+        battery_life_secs: read_battery_life_secs(),
     }
 }
 
@@ -576,4 +796,186 @@ pub fn set_default_audio_output(device_id: &str) -> Result<(), String> {
             Err("Failed to switch default audio output".to_string())
         }
     }
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Per-App Volume Mixer (WASAPI IAudioSessionManager2)                        */
+/* -------------------------------------------------------------------------- */
+
+#[derive(Serialize, Clone)]
+pub struct AppAudioSession {
+    pub pid: u32,
+    pub name: String,
+    pub volume_percent: u8,
+    pub muted: bool,
+}
+
+fn process_display_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let file = std::path::Path::new(&full)
+            .file_name()
+            .and_then(|n| n.to_str())?;
+        let cleaned = clean_process_name(file);
+        if cleaned.is_empty() {
+            return None;
+        }
+        let mut chars = cleaned.chars();
+        let pretty = match chars.next() {
+            Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+            None => cleaned,
+        };
+        Some(pretty)
+    }
+}
+
+fn default_session_manager() -> Option<IAudioSessionManager2> {
+    let enumerator = audio_enumerator()?;
+    unsafe {
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).ok()
+    }
+}
+
+pub fn list_app_audio_sessions() -> Vec<AppAudioSession> {
+    let Some(mgr) = default_session_manager() else {
+        return Vec::new();
+    };
+    let mut sessions: Vec<AppAudioSession> = Vec::new();
+    let mut seen_pids = std::collections::HashSet::<u32>::new();
+    let own_pid = std::process::id();
+
+    unsafe {
+        let Ok(enumerator) = mgr.GetSessionEnumerator() else {
+            return Vec::new();
+        };
+        let count = enumerator.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = enumerator.GetSession(i) else {
+                continue;
+            };
+            if let Ok(state) = ctrl.GetState() {
+                if state == AudioSessionStateExpired {
+                    continue;
+                }
+            }
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            let Ok(simple) = ctrl.cast::<ISimpleAudioVolume>() else {
+                continue;
+            };
+            let is_sys = ctrl2.IsSystemSoundsSession().0 == 0;
+            let pid = if is_sys {
+                0
+            } else {
+                ctrl2.GetProcessId().unwrap_or(0)
+            };
+            if pid == own_pid || !seen_pids.insert(pid) {
+                continue;
+            }
+            let name = if is_sys || pid == 0 {
+                "System Sounds".to_string()
+            } else {
+                process_display_name(pid).unwrap_or_else(|| format!("App #{pid}"))
+            };
+            let vol = simple
+                .GetMasterVolume()
+                .map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8)
+                .unwrap_or(100);
+            let muted = simple.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            sessions.push(AppAudioSession {
+                pid,
+                name,
+                volume_percent: vol,
+                muted,
+            });
+        }
+    }
+
+    sessions.sort_by(|a, b| {
+        if a.pid == 0 {
+            std::cmp::Ordering::Greater
+        } else if b.pid == 0 {
+            std::cmp::Ordering::Less
+        } else {
+            a.name.to_lowercase().cmp(&b.name.to_lowercase())
+        }
+    });
+    sessions
+}
+
+pub fn set_app_audio_volume(target_pid: u32, percent: u8) -> Result<(), String> {
+    let mgr = default_session_manager()
+        .ok_or_else(|| "Audio session manager unavailable".to_string())?;
+    let level = (percent.min(100) as f32) / 100.0;
+    unsafe {
+        let enumerator = mgr
+            .GetSessionEnumerator()
+            .map_err(|e| format!("Failed to enumerate audio sessions: {e}"))?;
+        let count = enumerator.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = enumerator.GetSession(i) else { continue };
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            let is_sys = ctrl2.IsSystemSoundsSession().0 == 0;
+            let pid = if is_sys { 0 } else { ctrl2.GetProcessId().unwrap_or(0) };
+            if pid == target_pid {
+                if let Ok(simple) = ctrl.cast::<ISimpleAudioVolume>() {
+                    let _ = simple.SetMasterVolume(level, std::ptr::null());
+                    if percent > 0 {
+                        let _ = simple.SetMute(false, std::ptr::null());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn toggle_app_audio_mute(target_pid: u32) -> Result<bool, String> {
+    let mgr = default_session_manager()
+        .ok_or_else(|| "Audio session manager unavailable".to_string())?;
+    let mut next_muted: Option<bool> = None;
+    unsafe {
+        let enumerator = mgr
+            .GetSessionEnumerator()
+            .map_err(|e| format!("Failed to enumerate audio sessions: {e}"))?;
+        let count = enumerator.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = enumerator.GetSession(i) else { continue };
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            let is_sys = ctrl2.IsSystemSoundsSession().0 == 0;
+            let pid = if is_sys { 0 } else { ctrl2.GetProcessId().unwrap_or(0) };
+            if pid == target_pid {
+                if let Ok(simple) = ctrl.cast::<ISimpleAudioVolume>() {
+                    let target_state = match next_muted {
+                        Some(m) => m,
+                        None => {
+                            let cur = simple.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                            let flipped = !cur;
+                            next_muted = Some(flipped);
+                            flipped
+                        }
+                    };
+                    let _ = simple.SetMute(target_state, std::ptr::null());
+                }
+            }
+        }
+    }
+    Ok(next_muted.unwrap_or(false))
 }

@@ -14,8 +14,11 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: resolve(import.meta.dirname, "index.html"),
-        topbar: resolve(import.meta.dirname, "topbar.html"),
-        dock: resolve(import.meta.dirname, "dock.html"),
+        topbar: resolve(import.meta.dirname, "pages/topbar.html"),
+        dock: resolve(import.meta.dirname, "pages/dock.html"),
+        settings: resolve(import.meta.dirname, "pages/settings.html"),
+        japanese: resolve(import.meta.dirname, "pages/japanese.html"),
+        japaneseQuiz: resolve(import.meta.dirname, "pages/japanese-quiz.html"),
       },
     },
   },

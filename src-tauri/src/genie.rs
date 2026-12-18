@@ -4,30 +4,58 @@ use std::ffi::OsStr;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
-    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetDeviceCaps,
+    ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BLENDFUNCTION, DIB_RGB_COLORS, SRCCOPY, VREFRESH,
 };
 use windows_sys::Win32::Storage::Xps::PrintWindow;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowLongW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, RegisterClassW, ShowWindow, TranslateMessage, UpdateLayeredWindow,
-    EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, MSG, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    IsWindowVisible, PeekMessageW, RegisterClassW, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, UpdateLayeredWindow, ANIMATIONINFO, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, MSG, PM_REMOVE, SPI_GETANIMATION, SPI_SETANIMATION,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 const _DEFAULT_GENIE_DURATION_MS: f64 = 410.0;
-const FRAME_BUDGET_MS: f64 = 16.0; // ~60 FPS pacing
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(u_period: u32) -> u32;
+    fn timeEndPeriod(u_period: u32) -> u32;
+}
+
+struct HighResTimerGuard;
+
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        unsafe {
+            timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        unsafe {
+            timeEndPeriod(1);
+        }
+    }
+}
+
+static SAVED_NATIVE_ANIM: AtomicI32 = AtomicI32::new(-1);
 const DOCK_SLOT_HALF_W: f64 = 20.0; // 40px wide, matches Dock icon size
 const MAX_SNAPSHOT_WIDTH: i32 = 960;
 const MAX_CACHED_SNAPSHOTS: usize = 6;
@@ -46,6 +74,11 @@ static CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
 static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
 static GENIE_ENABLED: AtomicBool = AtomicBool::new(true);
 static GENIE_DURATION_MS_CFG: AtomicU32 = AtomicU32::new(410);
+static LAST_ACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn last_active_hwnd() -> isize {
+    LAST_ACTIVE_HWND.load(Ordering::Relaxed)
+}
 
 pub fn get_genie_duration_ms() -> u32 {
     GENIE_DURATION_MS_CFG.load(Ordering::Relaxed)
@@ -61,8 +94,58 @@ pub fn is_genie_enabled() -> bool {
     GENIE_ENABLED.load(Ordering::Relaxed)
 }
 
+/// Suppresses native Windows minimize animation (session-only, no registry write)
+/// while Genie is active to prevent double-animation, and restores it cleanly when disabled/exiting.
+pub fn sync_native_min_animation(suppress: bool) {
+    unsafe {
+        if suppress {
+            if SAVED_NATIVE_ANIM.load(Ordering::SeqCst) == -1 {
+                let mut info = ANIMATIONINFO {
+                    cbSize: size_of::<ANIMATIONINFO>() as u32,
+                    iMinAnimate: 0,
+                };
+                if SystemParametersInfoW(
+                    SPI_GETANIMATION,
+                    info.cbSize,
+                    (&mut info as *mut ANIMATIONINFO).cast(),
+                    0,
+                ) != 0
+                {
+                    let orig = if info.iMinAnimate != 0 { 1 } else { 0 };
+                    SAVED_NATIVE_ANIM.store(orig, Ordering::SeqCst);
+                    if orig == 1 {
+                        info.iMinAnimate = 0;
+                        SystemParametersInfoW(
+                            SPI_SETANIMATION,
+                            info.cbSize,
+                            (&mut info as *mut ANIMATIONINFO).cast(),
+                            0,
+                        );
+                    }
+                }
+            }
+        } else if SAVED_NATIVE_ANIM.swap(-1, Ordering::SeqCst) == 1 {
+            let mut info = ANIMATIONINFO {
+                cbSize: size_of::<ANIMATIONINFO>() as u32,
+                iMinAnimate: 1,
+            };
+            SystemParametersInfoW(
+                SPI_SETANIMATION,
+                info.cbSize,
+                (&mut info as *mut ANIMATIONINFO).cast(),
+                0,
+            );
+        }
+    }
+}
+
 pub fn set_genie_enabled(enabled: bool) {
     GENIE_ENABLED.store(enabled, Ordering::Relaxed);
+    sync_native_min_animation(enabled);
+}
+
+pub fn shutdown() {
+    sync_native_min_animation(false);
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -165,22 +248,45 @@ pub fn capture_window(raw_hwnd: isize) -> Option<WindowSnapshot> {
         }
 
         let old_obj = SelectObject(mem_dc, hbm);
-        let ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
+        let mut ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
         let pixel_count = (width as usize) * (height as usize);
-        let mut non_zero_samples = 0usize;
+        let stride = (pixel_count / 256).max(1);
 
-        let result = if ok != 0 {
-            let src = std::slice::from_raw_parts(bits as *const u32, pixel_count);
-            // Sample quickly to reject blank/DRM black captures
-            let stride = (pixel_count / 256).max(1);
-            let mut idx = 0;
-            while idx < pixel_count {
-                if (src[idx] & 0x00FF_FFFF) != 0 {
-                    non_zero_samples += 1;
+        let count_non_zero = |slice: &[u32]| -> usize {
+            let mut n = 0usize;
+            let mut idx = 0usize;
+            while idx < slice.len() {
+                if (slice[idx] & 0x00FF_FFFF) != 0 {
+                    n += 1;
                 }
                 idx += stride;
             }
+            n
+        };
 
+        let src = std::slice::from_raw_parts(bits as *const u32, pixel_count);
+        let mut non_zero_samples = if ok != 0 { count_non_zero(src) } else { 0 };
+
+        // Fallback to live screen BitBlt for GPU-composited/Electron/UWP windows where PrintWindow returns black
+        if non_zero_samples < 4 {
+            let blt_ok = BitBlt(
+                mem_dc,
+                0,
+                0,
+                width,
+                height,
+                screen_dc,
+                rect.left,
+                rect.top,
+                SRCCOPY,
+            );
+            if blt_ok != 0 {
+                ok = 1;
+                non_zero_samples = count_non_zero(src);
+            }
+        }
+
+        let result = if ok != 0 {
             if non_zero_samples < 4 {
                 None
             } else if width > MAX_SNAPSHOT_WIDTH {
@@ -240,6 +346,7 @@ fn ensure_overlay_class() -> bool {
         let class_name = wide("PavilionGenieOverlayClass");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(genie_wnd_proc),
+            hInstance: GetModuleHandleW(null()),
             lpszClassName: class_name.as_ptr(),
             ..zeroed()
         };
@@ -277,6 +384,14 @@ where
     if !ensure_overlay_class() {
         return false;
     }
+
+    let (target_x, target_y) = if let Some((dx, dy, dw, dh)) = crate::shell::dock_rect() {
+        let clamped_x = target_x.clamp(dx, dx + dw);
+        let clamped_y = (dy + dh - 28).max(dy);
+        (clamped_x, clamped_y)
+    } else {
+        (target_x, target_y)
+    };
 
     let win_left = snap.rect.left;
     let win_top = snap.rect.top;
@@ -317,7 +432,7 @@ where
             canvas_h,
             null_mut(),
             null_mut(),
-            null_mut(),
+            GetModuleHandleW(null()),
             null(),
         );
         if overlay.is_null() {
@@ -325,6 +440,11 @@ where
         }
         let _guard = OverlayGuard(overlay);
         ShowWindow(overlay, SW_SHOWNOACTIVATE);
+        let mut pump_msg: MSG = zeroed();
+        while PeekMessageW(&mut pump_msg, overlay, 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&pump_msg);
+            DispatchMessageW(&pump_msg);
+        }
 
         let screen_dc = GetDC(null_mut());
         if screen_dc.is_null() {
@@ -400,6 +520,16 @@ where
         let mut prev_y_start: i32 = 0;
         let mut prev_y_end: i32 = -1;
         let mut first_hook_fired = false;
+
+        // Match active monitor refresh rate (60-120 Hz) with 1ms Windows timer precision
+        let raw_hz = GetDeviceCaps(screen_dc, VREFRESH as i32);
+        let refresh_hz = if raw_hz >= 50 {
+            (raw_hz as f64).clamp(60.0, 120.0)
+        } else {
+            60.0
+        };
+        let frame_budget_ms = 1000.0 / refresh_hz;
+        let _timer_guard = HighResTimerGuard::acquire();
 
         let anim_start = Instant::now();
         loop {
@@ -526,6 +656,11 @@ where
             prev_y_start = y_start;
             prev_y_end = y_end;
 
+            while PeekMessageW(&mut pump_msg, overlay, 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&pump_msg);
+                DispatchMessageW(&pump_msg);
+            }
+
             UpdateLayeredWindow(
                 overlay,
                 screen_dc,
@@ -547,13 +682,13 @@ where
                 break;
             }
 
-            // Smooth ~60 FPS pacing without Windows 15.6ms sleep overshoot
+            // Adaptive refresh-rate pacing using 1ms timer resolution (minimal CPU spin)
             let frame_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
-            let remain_ms = FRAME_BUDGET_MS - frame_ms;
-            if remain_ms > 2.5 {
-                thread::sleep(Duration::from_millis((remain_ms - 2.0) as u64));
+            let remain_ms = frame_budget_ms - frame_ms;
+            if remain_ms > 1.2 {
+                thread::sleep(Duration::from_millis((remain_ms - 0.5).floor() as u64));
             }
-            while frame_start.elapsed().as_secs_f64() * 1000.0 < FRAME_BUDGET_MS {
+            while frame_start.elapsed().as_secs_f64() * 1000.0 < frame_budget_ms {
                 thread::yield_now();
             }
         }
@@ -583,7 +718,23 @@ unsafe extern "system" fn win_event_callback(
     _event_thread: u32,
     _event_time: u32,
 ) {
-    if !is_genie_enabled() || event != EVENT_SYSTEM_MINIMIZESTART || id_object != 0 || hwnd.is_null() {
+    if id_object != 0 || hwnd.is_null() {
+        return;
+    }
+
+    if event == EVENT_SYSTEM_FOREGROUND {
+        let mut fg_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut fg_pid);
+        if fg_pid != 0 && fg_pid != std::process::id() {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_TOOLWINDOW) == 0 {
+                LAST_ACTIVE_HWND.store(hwnd as isize, Ordering::Relaxed);
+            }
+        }
+        return;
+    }
+
+    if !is_genie_enabled() || event != EVENT_SYSTEM_MINIMIZESTART {
         return;
     }
 
@@ -620,7 +771,7 @@ unsafe extern "system" fn win_event_callback(
         let snap_for_anim = snap.clone();
         store_snapshot(raw_hwnd, snap);
         crate::shell::peek_dock(900);
-        let (dx, dy) = crate::shell::dock_center_point();
+        let (dx, dy) = crate::taskbar::dock_icon_point_for_hwnd(raw_hwnd);
         thread::spawn(move || {
             play_genie(&snap_for_anim, dx, dy, false);
         });
@@ -632,8 +783,20 @@ pub fn start_minimize_hook() {
     if HOOK_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
+    if is_genie_enabled() {
+        sync_native_min_animation(true);
+    }
 
     thread::spawn(|| unsafe {
+        let _fg_hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(win_event_callback),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
         let hook = SetWinEventHook(
             EVENT_SYSTEM_MINIMIZESTART,
             EVENT_SYSTEM_MINIMIZESTART,

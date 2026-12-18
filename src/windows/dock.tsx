@@ -3,8 +3,8 @@ import { createRoot } from "react-dom/client";
 import "@fontsource-variable/inter";
 import "../styles/tokens.css";
 import "../styles/shell.css";
-import "./dock-window.css";
-import { Dock } from "../components/Dock";
+import "../styles/dock-window.css";
+import { Dock } from "../components/dock/Dock";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

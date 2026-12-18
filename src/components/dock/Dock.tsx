@@ -1,3 +1,4 @@
+import { getTranslations } from "../../i18n/translations";
 import { useEffect, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from "react";
 import {
   BrowserIcon,
@@ -23,7 +24,7 @@ import {
   useRunningDockApps,
   useTaskbarItems,
   type TaskbarItem,
-} from "../hooks/useSystem";
+} from "../../hooks/useSystem";
 
 interface StaticDockApp {
   id: string;
@@ -73,6 +74,7 @@ export function Dock() {
   const timer = useRef<number | null>(null);
   const visible = useDockVisible();
   const [prefs] = usePavilionPrefs();
+  const t = getTranslations(prefs.language);
   const iconPx = prefs.dockSize === "compact" ? 30 : prefs.dockSize === "large" ? 40 : 34;
   const taskbarItems = useTaskbarItems();
   const runningStatic = useRunningDockApps();
@@ -135,7 +137,7 @@ export function Dock() {
   };
 
   const magStyleFor = (idx: number): CSSProperties | undefined => {
-    if (!prefs.dockMagnification || hoverIdx === null || ctxMenu !== null) return undefined;
+    if (!prefs.dockMagnification || prefs.reduceMotion || hoverIdx === null || ctxMenu !== null) return undefined;
     const dist = Math.abs(hoverIdx - idx);
     if (dist === 0) return { transform: "translateY(-8px) scale(1.32)" };
     if (dist === 1) return { transform: "translateY(-4px) scale(1.15)" };
@@ -165,7 +167,7 @@ export function Dock() {
                     void activateTaskbarItem(item.target, item.hwnd, iconX, iconY);
                   }}
                 >
-                  {ctxMenu.item.minimized ? "Restore" : "Minimize"}
+                  {ctxMenu.item.minimized ? t.dockRestore : t.dockMinimize}
                 </button>
                 <button
                   type="button"
@@ -176,7 +178,7 @@ export function Dock() {
                     if (hwnd !== null) closeWindow(hwnd);
                   }}
                 >
-                  Close
+                  {t.dockClose}
                 </button>
               </>
             )}
@@ -189,7 +191,7 @@ export function Dock() {
                 void activateTaskbarItem(target, null);
               }}
             >
-              Open New
+              {t.dockOpenNew}
             </button>
           </div>
         )}
@@ -231,7 +233,7 @@ export function Dock() {
               </span>
               {!ctxMenu && (
                 <span className="dock__tooltip" role="tooltip">
-                  {item.minimized ? `${item.label} (Minimized)` : item.label}
+                  {item.minimized ? `${item.label} (${t.dockMinimizedTag})` : item.label}
                 </span>
               )}
               {item.running && (
@@ -258,7 +260,7 @@ export function Dock() {
           <button
             type="button"
             className={`dock__item${animClassFor(anim, "trash")}`}
-            aria-label="Recycle Bin"
+            aria-label={t.recycleBin}
             title=""
             onClick={() => {
               setCtxMenu(null);

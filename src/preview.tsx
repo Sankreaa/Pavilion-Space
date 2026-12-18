@@ -4,8 +4,8 @@ import "@fontsource-variable/inter";
 import "./styles/tokens.css";
 import "./styles/shell.css";
 import "./styles/preview.css";
-import { TopBar } from "./components/TopBar";
-import { Dock } from "./components/Dock";
+import { TopBar } from "./components/topbar/TopBar";
+import { Dock } from "./components/dock/Dock";
 
 function PreviewDesktop() {
   return (
