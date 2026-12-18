@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { type MouseEvent, useEffect, useMemo, useState } from "react";
 import {
   ArrowDownUp,
   BatteryCharging,
@@ -64,8 +64,18 @@ type OpenPanel =
   | "control"
   | "calendar";
 
+interface AnchorRect {
+  left: number;
+  right: number;
+}
+
 const MENUS = ["File", "Edit", "View", "Apps"] as const;
 const WEEKDAYS = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"] as const;
+
+function clampPopoverLeft(targetLeft: number, width: number): number {
+  const maxLeft = Math.max(8, window.innerWidth - width - 8);
+  return Math.max(8, Math.min(Math.round(targetLeft), maxLeft));
+}
 
 function buildCalendarDays(year: number, month: number) {
   const firstDay = new Date(year, month, 1).getDay();
@@ -94,6 +104,7 @@ export function TopBar() {
   const activeApp = useActiveWindowTitle();
 
   const [openPanel, setOpenPanel] = useState<OpenPanel>(null);
+  const [anchor, setAnchor] = useState<AnchorRect | null>(null);
   const [autohide, setAutohide] = useState(true);
   const [autostart, setAutostartState] = useState(false);
 
@@ -148,13 +159,34 @@ export function TopBar() {
     [calMonth.year, calMonth.month],
   );
 
-  const togglePanel = (panel: Exclude<OpenPanel, null>) => {
-    if (panel === "calendar" && openPanel !== "calendar") {
+  const togglePanel = (
+    panel: Exclude<OpenPanel, null>,
+    event?: MouseEvent<HTMLButtonElement>,
+  ) => {
+    if (openPanel === panel) {
+      setOpenPanel(null);
+      return;
+    }
+    if (event) {
+      const rect = event.currentTarget.getBoundingClientRect();
+      setAnchor({ left: rect.left, right: rect.right });
+    }
+    if (panel === "calendar") {
       const today = new Date();
       setCalMonth({ year: today.getFullYear(), month: today.getMonth() });
     }
-    setOpenPanel((cur) => (cur === panel ? null : panel));
+    setOpenPanel(panel);
   };
+
+  const leftPopoverStyle = (width: number) => ({
+    left: clampPopoverLeft(anchor?.left ?? 112, width),
+    width,
+  });
+
+  const rightPopoverStyle = (width: number) => ({
+    left: clampPopoverLeft((anchor?.right ?? window.innerWidth - 12) - width, width),
+    width,
+  });
 
   const shiftMonth = (delta: number) => {
     setCalMonth(({ year, month }) => {
@@ -229,7 +261,7 @@ export function TopBar() {
                 key={menu}
                 type="button"
                 className={`topbar__menu${openPanel === menu ? " is-active" : ""}`}
-                onClick={() => togglePanel(menu)}
+                onClick={(e) => togglePanel(menu, e)}
               >
                 {menu}
               </button>
@@ -245,7 +277,7 @@ export function TopBar() {
                 media.playing ? " is-playing" : ""
               }`}
               title={media.artist ? `${media.title} — ${media.artist}` : media.title}
-              onClick={() => togglePanel("media")}
+              onClick={(e) => togglePanel("media", e)}
             >
               <Music size={12} strokeWidth={2.3} className="topbar__media-icon" />
               <span className="topbar__media-text">
@@ -262,7 +294,7 @@ export function TopBar() {
             type="button"
             className={`topbar__icon-btn topbar__net${openPanel === "monitor" ? " is-active" : ""}`}
             title="System Monitor (CPU, RAM & Jaringan)"
-            onClick={() => togglePanel("monitor")}
+            onClick={(e) => togglePanel("monitor", e)}
           >
             <ArrowDownUp size={12} strokeWidth={2.2} />
             <span>{formatSpeed(stats.downBps + stats.upBps)}</span>
@@ -275,7 +307,7 @@ export function TopBar() {
             className={`topbar__icon-btn${openPanel === "wifi" ? " is-active" : ""}`}
             aria-label="Wi-Fi"
             title={status.wifiSsid ? `Wi-Fi: ${status.wifiSsid}` : "Wi-Fi"}
-            onClick={() => togglePanel("wifi")}
+            onClick={(e) => togglePanel("wifi", e)}
           >
             {status.wifiSsid ? (
               <Wifi size={14} strokeWidth={2.2} />
@@ -288,7 +320,7 @@ export function TopBar() {
             className={`topbar__icon-btn${openPanel === "volume" ? " is-active" : ""}`}
             aria-label={status.muted ? "Volume dibisukan" : `Volume ${status.volumePercent}%`}
             title="Atur Volume"
-            onClick={() => togglePanel("volume")}
+            onClick={(e) => togglePanel("volume", e)}
           >
             {renderVolumeIcon()}
             <span>{status.muted ? "Mute" : `${status.volumePercent}%`}</span>
@@ -311,7 +343,7 @@ export function TopBar() {
             className={`topbar__icon-btn${openPanel === "control" ? " is-active" : ""}`}
             aria-label="Control Center"
             title="Control Center"
-            onClick={() => togglePanel("control")}
+            onClick={(e) => togglePanel("control", e)}
           >
             <SlidersHorizontal size={13.5} strokeWidth={2.2} />
           </button>
@@ -321,7 +353,7 @@ export function TopBar() {
               openPanel === "calendar" ? " is-active" : ""
             }`}
             title="Buka Kalender"
-            onClick={() => togglePanel("calendar")}
+            onClick={(e) => togglePanel("calendar", e)}
           >
             <span className="topbar__date">{date}</span>
             <span className="topbar__time">{time}</span>
@@ -334,7 +366,7 @@ export function TopBar() {
           {openPanel === "File" && (
             <div
               className="topbar-popover topbar-popover--left"
-              style={{ left: 112 }}
+              style={leftPopoverStyle(195)}
               onClick={(e) => e.stopPropagation()}
             >
               <button
@@ -372,7 +404,7 @@ export function TopBar() {
           {openPanel === "Edit" && (
             <div
               className="topbar-popover topbar-popover--left"
-              style={{ left: 150 }}
+              style={leftPopoverStyle(185)}
               onClick={(e) => e.stopPropagation()}
             >
               <button
@@ -395,7 +427,7 @@ export function TopBar() {
           {openPanel === "View" && (
             <div
               className="topbar-popover topbar-popover--left"
-              style={{ left: 190 }}
+              style={leftPopoverStyle(205)}
               onClick={(e) => e.stopPropagation()}
             >
               <button type="button" className="topbar-popover__item" onClick={toggleAutohide}>
@@ -420,7 +452,7 @@ export function TopBar() {
           {openPanel === "Apps" && (
             <div
               className="topbar-popover topbar-popover--left"
-              style={{ left: 235 }}
+              style={leftPopoverStyle(190)}
               onClick={(e) => e.stopPropagation()}
             >
               <button
@@ -519,7 +551,7 @@ export function TopBar() {
           {openPanel === "monitor" && (
             <div
               className="topbar-popover topbar-popover--right topbar-monitor"
-              style={{ right: 200, width: 256 }}
+              style={rightPopoverStyle(256)}
               onClick={(e) => e.stopPropagation()}
             >
               <div className="topbar-popover__header">
@@ -598,7 +630,7 @@ export function TopBar() {
           {openPanel === "volume" && (
             <div
               className="topbar-popover topbar-popover--right"
-              style={{ right: 130, width: 220 }}
+              style={rightPopoverStyle(220)}
               onClick={(e) => e.stopPropagation()}
             >
               <div className="topbar-popover__header">
@@ -629,7 +661,7 @@ export function TopBar() {
           {openPanel === "wifi" && (
             <div
               className="topbar-popover topbar-popover--right"
-              style={{ right: 175, width: 220 }}
+              style={rightPopoverStyle(220)}
               onClick={(e) => e.stopPropagation()}
             >
               <div className="topbar-popover__header">
@@ -653,7 +685,7 @@ export function TopBar() {
           {openPanel === "control" && (
             <div
               className="topbar-popover topbar-popover--right topbar-control"
-              style={{ right: 12, width: 286 }}
+              style={rightPopoverStyle(286)}
               onClick={(e) => e.stopPropagation()}
             >
               <div className="topbar-control__grid">
@@ -775,7 +807,7 @@ export function TopBar() {
           {openPanel === "calendar" && (
             <div
               className="topbar-popover topbar-popover--right topbar-calendar"
-              style={{ right: 12, width: 244 }}
+              style={rightPopoverStyle(244)}
               onClick={(e) => e.stopPropagation()}
             >
               <div className="topbar-calendar__nav">
