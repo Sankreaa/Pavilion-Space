@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use serde::Serialize;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession,
@@ -13,7 +15,16 @@ pub struct MediaInfo {
     pub playing: bool,
 }
 
-fn current_session() -> Option<GlobalSystemMediaTransportControlsSession> {
+thread_local! {
+    static SESSION_MANAGER: RefCell<Option<GlobalSystemMediaTransportControlsSessionManager>> =
+        const { RefCell::new(None) };
+}
+
+fn get_manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
+    if let Some(cached) = SESSION_MANAGER.with(|cell| cell.borrow().clone()) {
+        return Some(cached);
+    }
+
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -21,7 +32,15 @@ fn current_session() -> Option<GlobalSystemMediaTransportControlsSession> {
         .ok()?
         .get()
         .ok()?;
-    manager.GetCurrentSession().ok()
+
+    SESSION_MANAGER.with(|cell| {
+        *cell.borrow_mut() = Some(manager.clone());
+    });
+    Some(manager)
+}
+
+fn current_session() -> Option<GlobalSystemMediaTransportControlsSession> {
+    get_manager()?.GetCurrentSession().ok()
 }
 
 pub fn read_media_info() -> Option<MediaInfo> {
