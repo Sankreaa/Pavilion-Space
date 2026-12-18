@@ -37,8 +37,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetForegroundWindow,
     SetLayeredWindowAttributes, SetWindowLongW, SetWindowPlacement, SetWindowPos, ShowWindow,
-    GWL_EXSTYLE, GW_OWNER, ICONINFO, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    GWL_EXSTYLE, GW_OWNER, ICONINFO, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
     WINDOWPLACEMENT, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
 };
 
@@ -73,7 +73,9 @@ struct SavedWindowState {
     was_maximized: bool,
 }
 
+const MAX_ICON_CACHE: usize = 128;
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+static RUNNING_ORDER: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static SAVED_WINDOWS: OnceLock<Mutex<HashMap<isize, SavedWindowState>>> = OnceLock::new();
 static ANIMATING_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 
@@ -102,6 +104,14 @@ impl Drop for AnimatingGuard {
             }
         }
     }
+}
+
+pub fn is_animating_hwnd(hwnd: isize) -> bool {
+    ANIMATING_HWNDS
+        .get()
+        .and_then(|set| set.lock().ok())
+        .map(|guard| guard.contains(&hwnd))
+        .unwrap_or(false)
 }
 
 #[inline]
@@ -276,6 +286,10 @@ fn extract_icon_via_shgetfileinfo(path: &str) -> Option<String> {
     }
 }
 
+pub(crate) fn extract_icon_for_path(path: &str) -> Option<String> {
+    extract_icon_data_url(path)
+}
+
 fn extract_icon_data_url(path: &str) -> Option<String> {
     let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(32)));
     if let Ok(guard) = cache.lock() {
@@ -293,6 +307,9 @@ fn extract_icon_data_url(path: &str) -> Option<String> {
     });
 
     if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_ICON_CACHE {
+            guard.clear();
+        }
         guard.insert(path.to_string(), extracted.clone());
     }
     extracted
@@ -425,6 +442,7 @@ fn running_windows() -> Vec<RunningWindow> {
                     | "Windows Input Experience"
                     | "Pavilion Top Bar"
                     | "Pavilion Dock"
+                    | "Pavilion Genie"
             )
         {
             return 1;
@@ -523,23 +541,43 @@ pub fn list_taskbar_items() -> Vec<TaskbarItem> {
         });
     }
 
-    // 2. Running apps (Win32 & UWP) not already covered by pinned items
-    let mut seen_running: HashSet<String> = HashSet::with_capacity(windows.len());
+    // 2. Running apps (Win32 & UWP) not already covered by pinned items, in STABLE insertion order
+    let mut running_map: HashMap<String, RunningWindow> = HashMap::with_capacity(windows.len());
+    let mut discovered_order: Vec<String> = Vec::with_capacity(windows.len());
     for win in windows {
         let exe_key = win.exe_path.to_ascii_lowercase();
-        if matched_exes.contains(&exe_key) || !seen_running.insert(exe_key) {
+        if matched_exes.contains(&exe_key) || running_map.contains_key(&exe_key) {
             continue;
         }
-        items.push(TaskbarItem {
-            id: format!("running:{}", win.norm_exe),
-            label: win.title,
-            target: win.exe_path.clone(),
-            icon_data_url: extract_icon_data_url(&win.exe_path),
-            running: true,
-            minimized: win.minimized,
-            pinned: false,
-            hwnd: Some(win.hwnd),
-        });
+        discovered_order.push(exe_key.clone());
+        running_map.insert(exe_key, win);
+    }
+
+    let ordered_keys: Vec<String> = {
+        let lock = RUNNING_ORDER.get_or_init(|| Mutex::new(Vec::new()));
+        let mut order = lock.lock().unwrap_or_else(|e| e.into_inner());
+        order.retain(|k| running_map.contains_key(k));
+        for key in discovered_order {
+            if !order.contains(&key) {
+                order.push(key);
+            }
+        }
+        order.clone()
+    };
+
+    for key in ordered_keys {
+        if let Some(win) = running_map.remove(&key) {
+            items.push(TaskbarItem {
+                id: format!("running:{}", win.norm_exe),
+                label: win.title,
+                target: win.exe_path.clone(),
+                icon_data_url: extract_icon_data_url(&win.exe_path),
+                running: true,
+                minimized: win.minimized,
+                pinned: false,
+                hwnd: Some(win.hwnd),
+            });
+        }
     }
 
     items
@@ -634,6 +672,32 @@ fn animate_minimize(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
         let start_w = (start_rect.right - start_rect.left).max(1) as f64;
         let start_h = (start_rect.bottom - start_rect.top).max(1) as f64;
 
+        // Try native macOS Genie funnel warp first; fallback to Scale+Fade if window is DRM/blank.
+        if let Some(snap) = if crate::genie::is_genie_enabled() { crate::genie::capture_window(raw_hwnd) } else { None } {
+            let snap_anim = snap.clone();
+            crate::genie::store_snapshot(raw_hwnd, snap);
+            crate::shell::peek_dock(900);
+            let mut wp_copy = wp;
+            crate::genie::play_genie_with_hooks(
+                &snap_anim,
+                icon_x,
+                icon_y,
+                false,
+                || unsafe {
+                    // Hide real window AFTER Frame 0 is on-screen so zero DWM animation or flicker occurs
+                    ShowWindow(handle, SW_HIDE);
+                },
+                || unsafe {
+                    ShowWindow(handle, SW_SHOWMINNOACTIVE);
+                    if has_wp {
+                        wp_copy.showCmd = SW_SHOWMINNOACTIVE as u32;
+                        SetWindowPlacement(handle, &wp_copy);
+                    }
+                },
+            );
+            return;
+        }
+
         if was_maximized {
             ShowWindow(handle, SW_SHOWNORMAL);
             SetWindowPos(
@@ -723,6 +787,29 @@ fn animate_restore(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
             }
         };
 
+        if let Some(mut snap) = if crate::genie::is_genie_enabled() { crate::genie::take_snapshot(raw_hwnd) } else { None } {
+            snap.rect = target_rect;
+            let ok = crate::genie::play_genie_with_hooks(
+                &snap,
+                icon_x,
+                icon_y,
+                true,
+                || {},
+                || unsafe {
+                    // Show real window BEFORE overlay drops so zero flicker occurs on restore
+                    if should_maximize {
+                        ShowWindow(handle, SW_MAXIMIZE);
+                    } else {
+                        ShowWindow(handle, SW_RESTORE);
+                    }
+                    SetForegroundWindow(handle);
+                },
+            );
+            if ok {
+                return;
+            }
+        }
+
         let end_x = target_rect.left as f64;
         let end_y = target_rect.top as f64;
         let end_w = (target_rect.right - target_rect.left).max(200) as f64;
@@ -805,7 +892,10 @@ pub fn activate_item(
                     return Ok("minimized");
                 }
 
-                SetForegroundWindow(handle);
+                if SetForegroundWindow(handle) == 0 {
+                    ShowWindow(handle, SW_SHOW);
+                    SetForegroundWindow(handle);
+                }
                 return Ok("focused");
             }
         }

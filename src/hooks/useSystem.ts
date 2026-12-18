@@ -17,6 +17,7 @@ interface RawNetworkStats {
 export interface SystemStatus {
   volumePercent: number;
   muted: boolean;
+  micMuted: boolean;
   batteryPercent: number | null;
   batteryCharging: boolean;
   wifiSsid: string | null;
@@ -26,6 +27,7 @@ export interface SystemStatus {
 interface RawSystemStatus {
   volume_percent: number;
   muted: boolean;
+  mic_muted?: boolean;
   battery_percent: number | null;
   battery_charging: boolean;
   wifi_ssid: string | null;
@@ -64,6 +66,20 @@ interface RawSystemMonitorStats {
   top_processes: RawProcessMemInfo[];
 }
 
+export interface SpotlightApp {
+  name: string;
+  path: string;
+  category: string;
+}
+
+export interface TrayItem {
+  id: string;
+  label: string;
+  exePath: string;
+  pid: number;
+  icon: string | null;
+}
+
 export interface TaskbarItem {
   id: string;
   label: string;
@@ -97,6 +113,7 @@ const PREVIEW_STATS: NetworkStats = {
 const PREVIEW_STATUS: SystemStatus = {
   volumePercent: 72,
   muted: false,
+  micMuted: false,
   batteryPercent: 100,
   batteryCharging: false,
   wifiSsid: "Pavilion Wi-Fi",
@@ -136,6 +153,7 @@ function mapSystemStatus(raw: RawSystemStatus): SystemStatus {
   return {
     volumePercent: raw.volume_percent,
     muted: raw.muted,
+    micMuted: Boolean(raw.mic_muted),
     batteryPercent: raw.battery_percent,
     batteryCharging: raw.battery_charging,
     wifiSsid: raw.wifi_ssid,
@@ -479,6 +497,390 @@ export function launchDockApp(id: string): void {
   void invoke("launch_dock_app", { id }).catch((error) => {
     console.warn(`Pavilion: could not launch dock app "${id}"`, error);
   });
+}
+
+export async function getTrayItems(): Promise<TrayItem[]> {
+  if (!isTauri()) {
+    return [
+      { id: "preview-1", label: "Steam", exePath: "", pid: 101, icon: null },
+      { id: "preview-2", label: "Google Drive", exePath: "", pid: 102, icon: null },
+      { id: "preview-3", label: "Adobe Creative Cloud", exePath: "", pid: 103, icon: null },
+    ];
+  }
+  try {
+    return await invoke<TrayItem[]>("get_tray_items");
+  } catch {
+    return [];
+  }
+}
+
+export async function activateTrayItem(pid: number, exePath: string): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    await invoke("activate_tray_item", { pid, exePath });
+  } catch {
+    // ignore
+  }
+}
+
+export async function quitTrayItem(pid: number): Promise<boolean> {
+  if (!isTauri()) return false;
+  try {
+    await invoke("quit_tray_item", { pid });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function openNativeTray(): void {
+  if (!isTauri()) return;
+  void invoke("open_native_tray").catch(() => {});
+}
+
+export function toggleMicMute(): void {
+  if (!isTauri()) return;
+  void invoke("toggle_mic_mute").catch(() => {});
+}
+
+export async function getBrightness(): Promise<number | null> {
+  if (!isTauri()) return 78;
+  try {
+    return await invoke<number | null>("get_brightness");
+  } catch {
+    return null;
+  }
+}
+
+export function setBrightness(percent: number): void {
+  if (!isTauri()) return;
+  void invoke("set_brightness", {
+    percent: Math.max(0, Math.min(100, Math.round(percent))),
+  }).catch(() => {});
+}
+
+export function openNotifications(): void {
+  if (!isTauri()) return;
+  void invoke("open_notifications").catch(() => {});
+}
+
+export function openClipboardHistory(): void {
+  if (!isTauri()) return;
+  void invoke("open_clipboard_history").catch(() => {});
+}
+
+export function snapActiveWindow(mode: "left" | "right" | "center" | "maximize"): void {
+  if (!isTauri()) return;
+  void invoke("snap_active_window", { mode }).catch(() => {});
+}
+
+export async function searchSpotlightApps(query: string): Promise<SpotlightApp[]> {
+  if (!isTauri()) {
+    const mock: SpotlightApp[] = [
+      { name: "Visual Studio Code", path: "", category: "App" },
+      { name: "Google Chrome", path: "", category: "App" },
+      { name: "Windows Terminal", path: "", category: "App" },
+      { name: "File Explorer", path: "", category: "App" },
+    ];
+    const q = query.trim().toLowerCase();
+    return q ? mock.filter((m) => m.name.toLowerCase().includes(q)) : mock;
+  }
+  try {
+    return await invoke<SpotlightApp[]>("spotlight_apps", { query });
+  } catch {
+    return [];
+  }
+}
+
+export function launchFilePath(path: string): void {
+  if (!isTauri() || !path) return;
+  void invoke("launch_path", { path }).catch(() => {});
+}
+
+
+export type DockIconSize = "compact" | "normal" | "large";
+export type PavilionTheme = "dark" | "glass" | "light";
+export type DockStyle = "rounded" | "pill" | "minimal";
+
+export interface PavilionPrefs {
+  dockMagnification: boolean;
+  dockSize: DockIconSize;
+  genieEnabled: boolean;
+  theme: PavilionTheme;
+  accent: string;
+  opacity: number;
+  dockStyle: DockStyle;
+  clock24h: boolean;
+  showDate: boolean;
+  showNetworkSpeed: boolean;
+  reduceMotion: boolean;
+  genieDurationMs: 280 | 410 | 550;
+  dockShowDelayMs: 0 | 150;
+  showNowPlaying: boolean;
+}
+
+export const PAVILION_ACCENTS = [
+  { id: "green", label: "Hijau", value: "#34c759" },
+  { id: "blue", label: "Biru", value: "#0a84ff" },
+  { id: "purple", label: "Ungu", value: "#bf5af2" },
+  { id: "orange", label: "Oranye", value: "#ff9f0a" },
+  { id: "pink", label: "Pink", value: "#ff375f" },
+  { id: "mono", label: "Monokrom", value: "#d1d1d6" },
+] as const;
+
+export const DEFAULT_PAVILION_PREFS: PavilionPrefs = {
+  dockMagnification: true,
+  dockSize: "normal",
+  genieEnabled: true,
+  theme: "dark",
+  accent: "#34c759",
+  opacity: 96,
+  dockStyle: "rounded",
+  clock24h: false,
+  showDate: true,
+  showNetworkSpeed: true,
+  reduceMotion: false,
+  genieDurationMs: 410,
+  dockShowDelayMs: 0,
+  showNowPlaying: true,
+};
+
+const PREFS_KEY = "pavilion_prefs_v1";
+const PREFS_EVENT = "pavilion-prefs-change";
+
+export function applyPavilionAppearance(prefs: PavilionPrefs): void {
+  const root = document.documentElement;
+  root.dataset.theme = prefs.theme;
+  root.dataset.dockStyle = prefs.dockStyle;
+  root.dataset.reduceMotion = prefs.reduceMotion ? "true" : "false";
+  const alpha = Math.max(0.65, Math.min(1, prefs.opacity / 100));
+  root.style.setProperty("--pavilion-accent", prefs.accent);
+  root.style.setProperty("--accent-green", prefs.accent);
+  root.style.setProperty("--pavilion-opacity", String(alpha));
+
+  if (prefs.theme === "light") {
+    root.style.setProperty("--bar-bg", `rgba(246, 246, 248, ${Math.min(0.98, alpha).toFixed(2)})`);
+    root.style.setProperty("--bar-fg", "#141418");
+    root.style.setProperty("--dock-bg", `rgba(244, 244, 248, ${Math.min(0.94, alpha).toFixed(2)})`);
+    root.style.setProperty("--dock-border", "rgba(0, 0, 0, 0.12)");
+    root.style.setProperty("--dock-tooltip-bg", "rgba(250, 250, 252, 0.96)");
+  } else if (prefs.theme === "glass") {
+    root.style.setProperty("--bar-bg", `rgba(16, 18, 24, ${Math.min(0.84, alpha * 0.82).toFixed(2)})`);
+    root.style.setProperty("--bar-fg", "#ffffff");
+    root.style.setProperty("--dock-bg", `rgba(18, 20, 28, ${Math.min(0.84, alpha * 0.80).toFixed(2)})`);
+    root.style.setProperty("--dock-border", "rgba(255, 255, 255, 0.16)");
+    root.style.setProperty("--dock-tooltip-bg", "rgba(18, 20, 28, 0.92)");
+  } else {
+    root.style.setProperty("--bar-bg", `rgba(0, 0, 0, ${alpha.toFixed(2)})`);
+    root.style.setProperty("--bar-fg", "#ffffff");
+    root.style.setProperty("--dock-bg", `rgba(9, 9, 11, ${alpha.toFixed(2)})`);
+    root.style.setProperty("--dock-border", "rgba(255, 255, 255, 0.08)");
+    root.style.setProperty("--dock-tooltip-bg", "rgba(16, 16, 20, 0.96)");
+  }
+
+  const radius =
+    prefs.dockStyle === "pill" ? "999px" : prefs.dockStyle === "minimal" ? "9px" : "18px";
+  root.style.setProperty("--dock-radius", radius);
+}
+
+export function readPavilionPrefs(): PavilionPrefs {
+  try {
+    const raw = window.localStorage.getItem(PREFS_KEY);
+    if (!raw) return DEFAULT_PAVILION_PREFS;
+    const parsed = JSON.parse(raw) as Partial<PavilionPrefs>;
+    return {
+      dockMagnification:
+        typeof parsed.dockMagnification === "boolean"
+          ? parsed.dockMagnification
+          : DEFAULT_PAVILION_PREFS.dockMagnification,
+      dockSize:
+        parsed.dockSize === "compact" || parsed.dockSize === "normal" || parsed.dockSize === "large"
+          ? parsed.dockSize
+          : DEFAULT_PAVILION_PREFS.dockSize,
+      genieEnabled:
+        typeof parsed.genieEnabled === "boolean"
+          ? parsed.genieEnabled
+          : DEFAULT_PAVILION_PREFS.genieEnabled,
+      theme:
+        parsed.theme === "dark" || parsed.theme === "glass" || parsed.theme === "light"
+          ? parsed.theme
+          : DEFAULT_PAVILION_PREFS.theme,
+      accent:
+        typeof parsed.accent === "string" && parsed.accent.startsWith("#")
+          ? parsed.accent
+          : DEFAULT_PAVILION_PREFS.accent,
+      opacity:
+        typeof parsed.opacity === "number" && Number.isFinite(parsed.opacity)
+          ? Math.max(65, Math.min(100, Math.round(parsed.opacity)))
+          : DEFAULT_PAVILION_PREFS.opacity,
+      dockStyle:
+        parsed.dockStyle === "rounded" || parsed.dockStyle === "pill" || parsed.dockStyle === "minimal"
+          ? parsed.dockStyle
+          : DEFAULT_PAVILION_PREFS.dockStyle,
+      clock24h:
+        typeof parsed.clock24h === "boolean"
+          ? parsed.clock24h
+          : DEFAULT_PAVILION_PREFS.clock24h,
+      showDate:
+        typeof parsed.showDate === "boolean"
+          ? parsed.showDate
+          : DEFAULT_PAVILION_PREFS.showDate,
+      showNetworkSpeed:
+        typeof parsed.showNetworkSpeed === "boolean"
+          ? parsed.showNetworkSpeed
+          : DEFAULT_PAVILION_PREFS.showNetworkSpeed,
+      reduceMotion:
+        typeof parsed.reduceMotion === "boolean"
+          ? parsed.reduceMotion
+          : DEFAULT_PAVILION_PREFS.reduceMotion,
+      genieDurationMs:
+        parsed.genieDurationMs === 280 || parsed.genieDurationMs === 410 || parsed.genieDurationMs === 550
+          ? parsed.genieDurationMs
+          : DEFAULT_PAVILION_PREFS.genieDurationMs,
+      dockShowDelayMs:
+        parsed.dockShowDelayMs === 0 || parsed.dockShowDelayMs === 150
+          ? parsed.dockShowDelayMs
+          : DEFAULT_PAVILION_PREFS.dockShowDelayMs,
+      showNowPlaying:
+        typeof parsed.showNowPlaying === "boolean"
+          ? parsed.showNowPlaying
+          : DEFAULT_PAVILION_PREFS.showNowPlaying,
+    };
+  } catch {
+    return DEFAULT_PAVILION_PREFS;
+  }
+}
+
+export function writePavilionPrefs(next: PavilionPrefs): void {
+  try {
+    window.localStorage.setItem(PREFS_KEY, JSON.stringify(next));
+    window.dispatchEvent(new CustomEvent(PREFS_EVENT, { detail: next }));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function setGenieEnabled(enabled: boolean): void {
+  if (!isTauri()) return;
+  void invoke<boolean>("set_genie_enabled", { enabled }).catch(() => {});
+}
+
+export function setGenieDurationMs(ms: number): void {
+  if (!isTauri()) return;
+  void invoke<number>("set_genie_duration_ms", { ms }).catch(() => {});
+}
+
+export function setDockShowDelayMs(ms: number): void {
+  if (!isTauri()) return;
+  void invoke<number>("set_dock_show_delay_ms", { ms }).catch(() => {});
+}
+
+export async function getTaskbarHidden(): Promise<boolean> {
+  if (!isTauri()) return true;
+  try {
+    return await invoke<boolean>("get_taskbar_hidden");
+  } catch {
+    return true;
+  }
+}
+
+export async function setTaskbarHidden(hidden: boolean): Promise<boolean> {
+  if (!isTauri()) return hidden;
+  try {
+    return await invoke<boolean>("set_taskbar_hidden", { hidden });
+  } catch {
+    return hidden;
+  }
+}
+
+export interface AudioOutputDevice {
+  id: string;
+  name: string;
+  is_default: boolean;
+}
+
+export async function getAudioOutputs(): Promise<AudioOutputDevice[]> {
+  if (!isTauri()) {
+    return [
+      { id: "spk", name: "Speakers (Realtek Audio)", is_default: true },
+      { id: "hdp", name: "Headphones (USB Audio)", is_default: false },
+    ];
+  }
+  try {
+    return await invoke<AudioOutputDevice[]>("get_audio_outputs");
+  } catch {
+    return [];
+  }
+}
+
+export async function setAudioOutput(deviceId: string): Promise<boolean> {
+  if (!isTauri()) return true;
+  try {
+    await invoke("set_audio_output", { deviceId });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function restartPavilion(): void {
+  if (!isTauri()) return;
+  void invoke("restart_app").catch(() => {});
+}
+
+export function usePavilionPrefs(): [
+  PavilionPrefs,
+  (patch: Partial<PavilionPrefs>) => void,
+  () => void,
+] {
+  const [prefs, setPrefs] = useState<PavilionPrefs>(() => readPavilionPrefs());
+
+  useEffect(() => {
+    applyPavilionAppearance(prefs);
+  }, [prefs]);
+
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === PREFS_KEY) setPrefs(readPavilionPrefs());
+    };
+    const onLocal = (e: Event) => {
+      const detail = (e as CustomEvent<PavilionPrefs>).detail;
+      setPrefs(detail ?? readPavilionPrefs());
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(PREFS_EVENT, onLocal);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(PREFS_EVENT, onLocal);
+    };
+  }, []);
+
+  const update = (patch: Partial<PavilionPrefs>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      writePavilionPrefs(next);
+      if (typeof patch.genieEnabled === "boolean") {
+        setGenieEnabled(patch.genieEnabled);
+      }
+      if (typeof patch.genieDurationMs === "number") {
+        setGenieDurationMs(patch.genieDurationMs);
+      }
+      if (typeof patch.dockShowDelayMs === "number") {
+        setDockShowDelayMs(patch.dockShowDelayMs);
+      }
+      return next;
+    });
+  };
+
+  const reset = () => {
+    writePavilionPrefs(DEFAULT_PAVILION_PREFS);
+    setPrefs(DEFAULT_PAVILION_PREFS);
+    setGenieEnabled(DEFAULT_PAVILION_PREFS.genieEnabled);
+    setGenieDurationMs(DEFAULT_PAVILION_PREFS.genieDurationMs);
+    setDockShowDelayMs(DEFAULT_PAVILION_PREFS.dockShowDelayMs);
+  };
+
+  return [prefs, update, reset];
 }
 
 export function quitPavilion(): void {

@@ -13,7 +13,12 @@ use sysinfo::{
     MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, System, MINIMUM_CPU_UPDATE_INTERVAL,
 };
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::core::{GUID, IUnknown, Interface};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Media::Audio::{
+    eCapture, eConsole, eRender, DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator,
+};
+use windows::Win32::System::Com::{CoTaskMemFree, STGM_READ};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
@@ -32,6 +37,7 @@ const RUN_VALUE_NAME: &str = "PavilionSpace";
 pub struct SystemStatus {
     pub volume_percent: u8,
     pub muted: bool,
+    pub mic_muted: bool,
     pub battery_percent: Option<u8>,
     pub battery_charging: bool,
     pub wifi_ssid: Option<String>,
@@ -60,7 +66,7 @@ struct CachedWifi {
 
 static WIFI_CACHE: OnceLock<Mutex<CachedWifi>> = OnceLock::new();
 static WIFI_REFRESHING: AtomicBool = AtomicBool::new(false);
-static SYS_MONITOR: OnceLock<Mutex<Option<System>>> = OnceLock::new();
+static SYS_MONITOR: OnceLock<Mutex<Option<(System, std::time::Instant)>>> = OnceLock::new();
 
 thread_local! {
     static AUDIO_ENUMERATOR: RefCell<Option<IMMDeviceEnumerator>> = const { RefCell::new(None) };
@@ -187,13 +193,84 @@ fn cached_wifi() -> (Option<String>, Option<u8>) {
     }
 }
 
+fn default_capture_endpoint() -> Option<IAudioEndpointVolume> {
+    AUDIO_ENUMERATOR.with(|cell| unsafe {
+        if cell.borrow().is_none() {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let created: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            *cell.borrow_mut() = Some(created);
+        }
+        let borrow = cell.borrow();
+        let enumerator = borrow.as_ref()?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eCapture, eConsole)
+            .ok()?;
+        device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()
+    })
+}
+
+fn read_mic_muted() -> bool {
+    let Some(endpoint) = default_capture_endpoint() else {
+        return false;
+    };
+    unsafe { endpoint.GetMute().map(|b| b.as_bool()).unwrap_or(false) }
+}
+
+pub fn toggle_mic_mute() -> Result<SystemStatus, String> {
+    let endpoint = default_capture_endpoint()
+        .ok_or_else(|| "Default microphone unavailable".to_string())?;
+    unsafe {
+        let muted = endpoint.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+        endpoint
+            .SetMute(!muted, std::ptr::null())
+            .map_err(|e| format!("Failed to toggle mic mute: {e}"))?;
+    }
+    Ok(read_system_status())
+}
+
+/// Reads laptop display brightness (0..=100) via WMI; returns None on desktop monitors without WMI backlight.
+pub fn get_brightness() -> Option<u8> {
+    let output = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentBrightness",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    text.parse::<u8>().ok().map(|v| v.min(100))
+}
+
+/// Sets laptop display brightness (0..=100) via WMI off-thread.
+pub fn set_brightness(percent: u8) {
+    let clamped = percent.min(100);
+    std::thread::spawn(move || {
+        let cmd = format!(
+            "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue | Select-Object -First 1) | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=1;Brightness={clamped}}} | Out-Null"
+        );
+        let _ = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    });
+}
+
 pub fn read_system_status() -> SystemStatus {
     let (volume_percent, muted) = read_volume();
+    let mic_muted = read_mic_muted();
     let (battery_percent, battery_charging) = read_battery();
     let (wifi_ssid, wifi_signal) = cached_wifi();
     SystemStatus {
         volume_percent,
         muted,
+        mic_muted,
         battery_percent,
         battery_charging,
         wifi_ssid,
@@ -255,11 +332,11 @@ pub fn read_system_monitor() -> SystemMonitorStats {
         if let Ok(mut sys) = System::new() {
             sys.refresh_cpu_usage();
             std::thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL);
-            *guard = Some(sys);
+            *guard = Some((sys, std::time::Instant::now()));
         }
     }
 
-    let Some(sys) = guard.as_mut() else {
+    let Some((sys, last_used)) = guard.as_mut() else {
         return SystemMonitorStats {
             cpu_percent: 0.0,
             mem_used_bytes: 0,
@@ -268,6 +345,7 @@ pub fn read_system_monitor() -> SystemMonitorStats {
         };
     };
 
+    *last_used = std::time::Instant::now();
     sys.refresh_cpu_usage();
     sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
     sys.refresh_processes_specifics(
@@ -378,6 +456,124 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
             Ok(enabled)
         } else {
             Err(format!("Registry update failed with code {res}"))
+        }
+    }
+}
+
+/// Frees the cached sysinfo::System process table if the System Monitor popover has been idle for >= 15s.
+pub fn drop_idle_system_monitor() {
+    let Some(cell) = SYS_MONITOR.get() else {
+        return;
+    };
+    if let Ok(mut guard) = cell.try_lock() {
+        if let Some((_, last_used)) = guard.as_ref() {
+            if last_used.elapsed() >= std::time::Duration::from_secs(15) {
+                *guard = None;
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+pub struct AudioOutputDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+
+/// Lists active Windows audio playback (render) devices on-demand.
+pub fn list_audio_outputs() -> Vec<AudioOutputDevice> {
+    let mut devices = Vec::new();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return devices;
+        };
+
+        let default_id = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .ok()
+            .and_then(|dev| dev.GetId().ok())
+            .map(|pwstr| {
+                let s = pwstr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pwstr.0 as *const _));
+                s
+            })
+            .unwrap_or_default();
+
+        let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+            return devices;
+        };
+        let count = collection.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(dev) = collection.Item(i) else {
+                continue;
+            };
+            let id = match dev.GetId() {
+                Ok(pwstr) => {
+                    let s = pwstr.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(pwstr.0 as *const _));
+                    s
+                }
+                Err(_) => continue,
+            };
+            let name = dev
+                .OpenPropertyStore(STGM_READ)
+                .ok()
+                .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName).ok())
+                .map(|prop| prop.to_string())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Audio Output".to_string());
+
+            devices.push(AudioOutputDevice {
+                is_default: id == default_id,
+                id,
+                name,
+            });
+        }
+    }
+    devices
+}
+
+/// Switches the default Windows audio output device using COM IPolicyConfig::SetDefaultEndpoint (vtable slot 13).
+pub fn set_default_audio_output(device_id: &str) -> Result<(), String> {
+    if device_id.trim().is_empty() {
+        return Err("Empty device id".to_string());
+    }
+    let wide_id = wide(device_id);
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let unk: IUnknown =
+            CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
+                .map_err(|e| format!("PolicyConfig init failed: {e}"))?;
+        let mut raw_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hr = unk.query(&IID_IPOLICY_CONFIG, &mut raw_ptr);
+        if hr.is_err() || raw_ptr.is_null() {
+            return Err("IPolicyConfig unavailable".to_string());
+        }
+        let vtable = *(raw_ptr as *const *const usize);
+        let set_default: unsafe extern "system" fn(*mut std::ffi::c_void, *const u16, u32) -> i32 =
+            std::mem::transmute(*vtable.add(13));
+        let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+            std::mem::transmute(*vtable.add(2));
+
+        // Apply for eConsole (0), eMultimedia (1), and eCommunications (2)
+        let mut ok = false;
+        for role in 0u32..=2u32 {
+            if set_default(raw_ptr, wide_id.as_ptr(), role) >= 0 {
+                ok = true;
+            }
+        }
+        release(raw_ptr);
+        if ok {
+            Ok(())
+        } else {
+            Err("Failed to switch default audio output".to_string())
         }
     }
 }

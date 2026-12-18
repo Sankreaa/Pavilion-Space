@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from "react";
 import {
   BrowserIcon,
   CalendarIcon,
@@ -19,6 +19,7 @@ import {
   launchDockApp,
   setDockMenuOpen,
   useDockVisible,
+  usePavilionPrefs,
   useRunningDockApps,
   useTaskbarItems,
   type TaskbarItem,
@@ -68,8 +69,11 @@ function animClassFor(anim: ActiveAnim | null, id: string): string {
 export function Dock() {
   const [anim, setAnim] = useState<ActiveAnim | null>(null);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const timer = useRef<number | null>(null);
   const visible = useDockVisible();
+  const [prefs] = usePavilionPrefs();
+  const iconPx = prefs.dockSize === "compact" ? 30 : prefs.dockSize === "large" ? 40 : 34;
   const taskbarItems = useTaskbarItems();
   const runningStatic = useRunningDockApps();
 
@@ -130,6 +134,15 @@ export function Dock() {
     setCtxMenu({ item, iconX, iconY });
   };
 
+  const magStyleFor = (idx: number): CSSProperties | undefined => {
+    if (!prefs.dockMagnification || hoverIdx === null || ctxMenu !== null) return undefined;
+    const dist = Math.abs(hoverIdx - idx);
+    if (dist === 0) return { transform: "translateY(-8px) scale(1.32)" };
+    if (dist === 1) return { transform: "translateY(-4px) scale(1.15)" };
+    if (dist === 2) return { transform: "translateY(-1px) scale(1.05)" };
+    return undefined;
+  };
+
   const dockClass = `dock${visible ? "" : " is-hidden"}`;
 
   if (taskbarItems && taskbarItems.length > 0) {
@@ -181,8 +194,8 @@ export function Dock() {
           </div>
         )}
 
-        <nav className={dockClass} aria-label="Dock" aria-hidden={!visible}>
-          {taskbarItems.map((item) => (
+        <nav className={dockClass} aria-label="Dock" aria-hidden={!visible} onMouseLeave={() => setHoverIdx(null)}>
+          {taskbarItems.map((item, idx) => (
             <button
               key={item.id}
               type="button"
@@ -192,11 +205,12 @@ export function Dock() {
               onClick={(e) => {
                 void handleTaskbarClick(e, item);
               }}
+              onMouseEnter={() => setHoverIdx(idx)}
               onContextMenu={(e) => handleContextMenu(e, item)}
             >
               <span
                 className="dock__icon"
-                style={{ display: "grid", placeItems: "center" }}
+                style={{ display: "grid", placeItems: "center", ...magStyleFor(idx) }}
               >
                 {item.iconDataUrl ? (
                   <img
@@ -204,8 +218,8 @@ export function Dock() {
                     alt=""
                     draggable={false}
                     style={{
-                      width: 34,
-                      height: 34,
+                      width: iconPx,
+                      height: iconPx,
                       objectFit: "contain",
                       borderRadius: 8,
                       display: "block",
@@ -267,7 +281,7 @@ export function Dock() {
   }
 
   return (
-    <nav className={dockClass} aria-label="Dock" aria-hidden={!visible}>
+    <nav className={dockClass} aria-label="Dock" aria-hidden={!visible} onMouseLeave={() => setHoverIdx(null)}>
       {PREVIEW_DOCK_APPS.map((app) => (
         <button
           key={app.id}

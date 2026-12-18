@@ -1,7 +1,9 @@
+mod genie;
 mod media;
 mod shell;
 mod system_status;
 mod taskbar;
+mod tray;
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Mutex;
@@ -12,13 +14,14 @@ use serde::Serialize;
 use sysinfo::Networks;
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, SystemParametersInfoW,
     SPI_GETWORKAREA,
 };
 
 const TOPBAR_HEIGHT: f64 = 30.0;
-const TOPBAR_EXPANDED_HEIGHT: f64 = 340.0;
+const TOPBAR_EXPANDED_HEIGHT: f64 = 430.0;
 const DOCK_WINDOW_HEIGHT: f64 = 112.0;
 const DOCK_BOTTOM_MARGIN: f64 = 8.0;
 const DOCK_PILL_HEIGHT: f64 = 56.0;
@@ -30,6 +33,7 @@ const DOCK_DIVIDER_EXTRA: f64 = 16.0;
 const DOCK_RESERVED_HEIGHT: f64 = DOCK_PILL_HEIGHT + DOCK_BOTTOM_MARGIN;
 
 const MONITOR_TICK: Duration = Duration::from_millis(250);
+const WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion --disable-background-networking --disable-component-update --disable-extensions --disable-sync --disk-cache-size=1 --media-cache-size=1 --js-flags=--max-old-space-size=64";
 
 static MONITOR_PHYS_X: AtomicI32 = AtomicI32::new(0);
 static MONITOR_PHYS_Y: AtomicI32 = AtomicI32::new(0);
@@ -167,6 +171,12 @@ fn read_active_window_title() -> String {
 }
 
 /// Unified Rust background monitor: pushes Tauri events only when state changes.
+fn trim_working_set() {
+    unsafe {
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
 fn start_system_monitor(app: tauri::AppHandle) {
     if MONITOR_RUNNING.swap(true, Ordering::SeqCst) {
         return;
@@ -197,13 +207,19 @@ fn start_system_monitor(app: tauri::AppHandle) {
                 last_title = title;
             }
 
-            // Refresh Wi-Fi SSID & signal every 10s off-thread so 250ms loop never stalls
+            // Refresh Wi-Fi SSID & signal every 10s off-thread & free idle sysinfo table
             if tick % 40 == 0 {
                 system_status::refresh_wifi_async();
+                system_status::drop_idle_system_monitor();
             }
 
-            // Network + System status + Media + Taskbar every 1000ms (4 x 250ms)
-            if tick % 4 == 0 {
+            // Trim unused Rust working-set pages after startup settles (~6s) and every 60s
+            if tick == 24 || (tick > 0 && tick % 240 == 0) {
+                trim_working_set();
+            }
+
+            // Network + System status + Media + Taskbar every 1000ms (paused while fullscreen)
+            if !is_fs && tick % 4 == 0 {
                 let net_state = app.state::<Mutex<NetworkState>>();
                 let stats = sample_network_stats(&net_state);
                 if last_net != Some(stats) {
@@ -218,8 +234,8 @@ fn start_system_monitor(app: tauri::AppHandle) {
                 }
 
                 let current_media = media::read_media_info();
-                if last_media.as_ref() != Some(¤t_media) {
-                    let _ = app.emit("pavilion://media", ¤t_media);
+                if last_media.as_ref() != Some(&current_media) {
+                    let _ = app.emit("pavilion://media", &current_media);
                     last_media = Some(current_media);
                 }
 
@@ -368,6 +384,116 @@ fn launch_dock_app(id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn get_tray_items() -> Vec<tray::TrayItem> {
+    tray::list_tray_items()
+}
+
+#[tauri::command]
+fn activate_tray_item(pid: u32, exe_path: String) -> Result<(), String> {
+    tray::activate_tray_item(pid, &exe_path)
+}
+
+#[tauri::command]
+fn quit_tray_item(pid: u32) -> Result<(), String> {
+    tray::quit_tray_item(pid)
+}
+
+#[tauri::command]
+fn open_native_tray() {
+    tray::open_native_tray();
+}
+
+#[tauri::command]
+fn toggle_mic_mute(app: tauri::AppHandle) -> Result<system_status::SystemStatus, String> {
+    let status = system_status::toggle_mic_mute()?;
+    let _ = app.emit("pavilion://system-status", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+fn get_brightness() -> Option<u8> {
+    system_status::get_brightness()
+}
+
+#[tauri::command]
+fn set_brightness(percent: u8) {
+    system_status::set_brightness(percent);
+}
+
+#[tauri::command]
+fn open_notifications() {
+    shell::open_notifications();
+}
+
+#[tauri::command]
+fn open_clipboard_history() {
+    shell::open_clipboard_history();
+}
+
+#[tauri::command]
+fn snap_active_window(mode: String) {
+    shell::snap_active_window(&mode);
+}
+
+#[tauri::command]
+fn spotlight_apps(query: String) -> Vec<shell::SpotlightApp> {
+    shell::search_spotlight_apps(&query)
+}
+
+#[tauri::command]
+fn launch_path(path: String) {
+    shell::launch_file_path(&path);
+}
+
+#[tauri::command]
+fn get_genie_enabled() -> bool {
+    genie::is_genie_enabled()
+}
+
+#[tauri::command]
+fn set_genie_enabled(enabled: bool) -> bool {
+    genie::set_genie_enabled(enabled);
+    enabled
+}
+
+#[tauri::command]
+fn set_genie_duration_ms(ms: u32) -> u32 {
+    genie::set_genie_duration_ms(ms)
+}
+
+#[tauri::command]
+fn get_taskbar_hidden() -> bool {
+    shell::is_native_taskbar_hidden()
+}
+
+#[tauri::command]
+fn set_taskbar_hidden(hidden: bool) -> bool {
+    shell::set_native_taskbar_hidden(hidden)
+}
+
+#[tauri::command]
+fn set_dock_show_delay_ms(ms: u32) -> u32 {
+    shell::set_dock_show_delay_ms(ms)
+}
+
+#[tauri::command]
+fn get_audio_outputs() -> Vec<system_status::AudioOutputDevice> {
+    system_status::list_audio_outputs()
+}
+
+#[tauri::command]
+fn set_audio_output(device_id: String) -> Result<(), String> {
+    system_status::set_default_audio_output(&device_id)
+}
+
+#[tauri::command]
+fn restart_app(app: tauri::AppHandle) {
+    MONITOR_RUNNING.store(false, Ordering::SeqCst);
+    shell::shutdown();
+    app.restart();
+}
+
+#[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
     thread::spawn(move || {
         if shell::confirm_quit() {
@@ -455,6 +581,7 @@ fn create_overlay_windows(app: &tauri::App) -> tauri::Result<()> {
         .resizable(false)
         .shadow(false)
         .focused(false)
+        .additional_browser_args(WEBVIEW_BROWSER_ARGS)
         .build()?;
 
     let dock = WebviewWindowBuilder::new(app, "dock", WebviewUrl::App("dock.html".into()))
@@ -468,6 +595,7 @@ fn create_overlay_windows(app: &tauri::App) -> tauri::Result<()> {
         .resizable(false)
         .shadow(false)
         .focused(false)
+        .additional_browser_args(WEBVIEW_BROWSER_ARGS)
         .build()?;
 
     let topbar_hwnd = topbar.hwnd().map(|hwnd| hwnd.0 as isize).unwrap_or(0);
@@ -502,6 +630,7 @@ fn create_overlay_windows(app: &tauri::App) -> tauri::Result<()> {
             .resizable(false)
             .shadow(false)
             .focused(false)
+            .additional_browser_args(WEBVIEW_BROWSER_ARGS)
             .build()
             {
                 let hwnd = extra.hwnd().map(|h| h.0 as isize).unwrap_or(0);
@@ -543,6 +672,7 @@ fn create_overlay_windows(app: &tauri::App) -> tauri::Result<()> {
     }
 
     start_system_monitor(app.handle().clone());
+    genie::start_minimize_hook();
 
     Ok(())
 }
@@ -576,6 +706,27 @@ pub fn run() {
             activate_taskbar_item,
             running_apps,
             launch_dock_app,
+            get_tray_items,
+            activate_tray_item,
+            quit_tray_item,
+            open_native_tray,
+            toggle_mic_mute,
+            get_brightness,
+            set_brightness,
+            open_notifications,
+            open_clipboard_history,
+            snap_active_window,
+            spotlight_apps,
+            launch_path,
+            get_genie_enabled,
+            set_genie_enabled,
+            set_genie_duration_ms,
+            get_taskbar_hidden,
+            set_taskbar_hidden,
+            set_dock_show_delay_ms,
+            get_audio_outputs,
+            set_audio_output,
+            restart_app,
             quit_app
         ])
         .setup(|app| {

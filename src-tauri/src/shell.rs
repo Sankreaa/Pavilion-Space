@@ -10,8 +10,8 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicBool, AtomicI32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_SYNCHRONIZE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, KEYEVENTF_KEYUP, VK_D, VK_LWIN,
+    keybd_event, KEYEVENTF_KEYUP, VK_D, VK_LWIN, VK_N, VK_V,
 };
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteW, SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
@@ -31,12 +31,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, MessageBoxW, PostMessageW, SetWindowPos,
     ShowWindow, IDOK, MB_ICONQUESTION, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_CLOSE,
+    SWP_NOZORDER, SPI_GETWORKAREA, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SystemParametersInfoW, WM_CLOSE,
 };
 
 const WATCHDOG_FLAG: &str = "--pavilion-restore-taskbar-watchdog";
 
-const LAYOUT_TICK: Duration = Duration::from_millis(120);
+const LAYOUT_TICK: Duration = Duration::from_millis(300);
 const TASKBAR_CHECK_EVERY: u32 = 6;
 const DOCK_HIDE_DELAY: Duration = Duration::from_millis(420);
 const DOCK_TRIGGER_EDGE_PX: i32 = 4;
@@ -46,6 +46,26 @@ static WATCHER_RUNNING: AtomicBool = AtomicBool::new(false);
 static WATCHDOG_SPAWNED: AtomicBool = AtomicBool::new(false);
 static CLICKTHROUGH_RUNNING: AtomicBool = AtomicBool::new(false);
 static DOCK_AUTOHIDE: AtomicBool = AtomicBool::new(true);
+static DOCK_SHOW_DELAY_MS: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_dock_show_delay_ms(ms: u32) -> u32 {
+    let clamped = ms.min(500);
+    DOCK_SHOW_DELAY_MS.store(clamped, Ordering::Relaxed);
+    clamped
+}
+
+pub fn is_native_taskbar_hidden() -> bool {
+    TASKBAR_HIDDEN.load(Ordering::Relaxed)
+}
+
+pub fn set_native_taskbar_hidden(hidden: bool) -> bool {
+    if hidden {
+        hide_native_taskbar();
+    } else {
+        restore_native_taskbar();
+    }
+    TASKBAR_HIDDEN.load(Ordering::Relaxed)
+}
 static DOCK_VISIBLE: AtomicBool = AtomicBool::new(true);
 static DOCK_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -117,7 +137,27 @@ pub fn is_dock_visible() -> bool {
     DOCK_VISIBLE.load(Ordering::Relaxed)
 }
 
-#[inline]
+static DOCK_PEEK_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Temporarily pops the Auto-Hide Dock up (e.g., to catch a Genie minimize animation).
+pub fn peek_dock(duration_ms: u64) {
+    if let Ok(mut guard) = DOCK_PEEK_UNTIL.lock() {
+        *guard = Some(Instant::now() + Duration::from_millis(duration_ms));
+    }
+}
+
+fn is_dock_peeking() -> bool {
+    if let Ok(mut guard) = DOCK_PEEK_UNTIL.lock() {
+        if let Some(until) = *guard {
+            if Instant::now() < until {
+                return true;
+            }
+            *guard = None;
+        }
+    }
+    false
+}
+
 pub fn set_dock_menu_open(open: bool) {
     DOCK_MENU_OPEN.store(open, Ordering::SeqCst);
 }
@@ -215,6 +255,16 @@ pub fn place_dock(hwnd: isize, x: i32, y: i32, width: i32, height: i32) {
             height,
         },
     );
+}
+
+/// Returns the physical screen coordinates of the dock's horizontal center & bottom edge.
+pub fn dock_center_point() -> (i32, i32) {
+    if let Ok(guard) = DOCK_TARGET.lock() {
+        if let Some(target) = guard.as_ref() {
+            return (target.x + target.width / 2, target.y + target.height - 28);
+        }
+    }
+    (960, 1040)
 }
 
 fn enforce_one(target: &OverlayTarget) {
@@ -550,6 +600,7 @@ pub fn start_dock_clickthrough(
         let mut visible = initial_visible;
         let mut interactive = false;
         let mut leave_since: Option<Instant> = None;
+        let mut edge_since: Option<Instant> = None;
 
         while CLICKTHROUGH_RUNNING.load(Ordering::Relaxed) {
             let fullscreen = FULLSCREEN_ACTIVE.load(Ordering::Relaxed);
@@ -564,8 +615,17 @@ pub fn start_dock_clickthrough(
             let top = PILL_TOP.load(Ordering::Relaxed);
             let bottom = PILL_BOTTOM.load(Ordering::Relaxed);
 
-            let inside_pill =
-                ok && cursor.x >= left && cursor.x < right && cursor.y >= top && cursor.y < bottom;
+            let inside_pill = ok
+                && cursor.x >= left - 16
+                && cursor.x < right + 16
+                && cursor.y >= top - 18
+                && cursor.y <= screen_bottom;
+            let at_bottom_edge = ok && cursor.y >= screen_bottom - DOCK_TRIGGER_EDGE_PX;
+            let near_pill = ok
+                && cursor.x >= left - 18
+                && cursor.x < right + 18
+                && cursor.y >= top - 16
+                && cursor.y <= screen_bottom;
 
             if fullscreen {
                 if visible {
@@ -581,7 +641,7 @@ pub fn start_dock_clickthrough(
                     DOCK_VISIBLE.store(true, Ordering::Relaxed);
                     let _ = dock.emit("pavilion://dock-visibility", true);
                 }
-            } else if menu_open {
+            } else if menu_open || is_dock_peeking() {
                 leave_since = None;
                 if !visible {
                     visible = true;
@@ -589,19 +649,24 @@ pub fn start_dock_clickthrough(
                     let _ = dock.emit("pavilion://dock-visibility", true);
                 }
             } else {
-                let at_bottom_edge = ok && cursor.y >= screen_bottom - DOCK_TRIGGER_EDGE_PX;
-                let near_pill = ok
-                    && cursor.x >= left - 18
-                    && cursor.x < right + 18
-                    && cursor.y >= top - 16
-                    && cursor.y <= screen_bottom;
-
                 if !visible {
                     if at_bottom_edge {
-                        visible = true;
-                        leave_since = None;
-                        DOCK_VISIBLE.store(true, Ordering::Relaxed);
-                        let _ = dock.emit("pavilion://dock-visibility", true);
+                        let delay_ms = DOCK_SHOW_DELAY_MS.load(Ordering::Relaxed) as u64;
+                        let ready = if delay_ms == 0 {
+                            true
+                        } else {
+                            let started = *edge_since.get_or_insert_with(Instant::now);
+                            started.elapsed() >= Duration::from_millis(delay_ms)
+                        };
+                        if ready {
+                            visible = true;
+                            leave_since = None;
+                            edge_since = None;
+                            DOCK_VISIBLE.store(true, Ordering::Relaxed);
+                            let _ = dock.emit("pavilion://dock-visibility", true);
+                        }
+                    } else {
+                        edge_since = None;
                     }
                 } else if near_pill || at_bottom_edge {
                     leave_since = None;
@@ -622,7 +687,14 @@ pub fn start_dock_clickthrough(
                 let _ = dock.set_ignore_cursor_events(!should_interact);
             }
 
-            thread::sleep(Duration::from_millis(25));
+            let sleep_ms = if fullscreen {
+                120
+            } else if !visible && !near_pill && !at_bottom_edge && !menu_open {
+                60
+            } else {
+                16
+            };
+            thread::sleep(Duration::from_millis(sleep_ms));
         }
     });
 }
@@ -778,4 +850,209 @@ pub fn confirm_quit() -> bool {
         )
     };
     result == IDOK
+}
+
+/// Opens Windows 11 Notification Center via Win+N.
+pub fn open_notifications() {
+    unsafe {
+        keybd_event(VK_LWIN as u8, 0, 0, 0);
+        keybd_event(VK_N as u8, 0, 0, 0);
+        keybd_event(VK_N as u8, 0, KEYEVENTF_KEYUP, 0);
+        keybd_event(VK_LWIN as u8, 0, KEYEVENTF_KEYUP, 0);
+    }
+}
+
+/// Opens Windows Clipboard History via Win+V.
+pub fn open_clipboard_history() {
+    unsafe {
+        keybd_event(VK_LWIN as u8, 0, 0, 0);
+        keybd_event(VK_V as u8, 0, 0, 0);
+        keybd_event(VK_V as u8, 0, KEYEVENTF_KEYUP, 0);
+        keybd_event(VK_LWIN as u8, 0, KEYEVENTF_KEYUP, 0);
+    }
+}
+
+unsafe extern "system" fn find_top_app_window_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == 0 || pid == std::process::id() {
+        return 1;
+    }
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if GetWindowRect(hwnd, &mut rect) == 0 || (rect.right - rect.left) < 120 || (rect.bottom - rect.top) < 80 {
+        return 1;
+    }
+    let mut cls = [0u16; 64];
+    let len = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+    if len > 0 {
+        let name = String::from_utf16_lossy(&cls[..len as usize]);
+        if matches!(
+            name.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            return 1;
+        }
+    }
+    let out = &mut *(lparam as *mut HWND);
+    *out = hwnd;
+    0
+}
+
+/// Snaps the topmost user application window to left, right, center, or maximize.
+pub fn snap_active_window(mode: &str) {
+    unsafe {
+        let mut target: HWND = std::ptr::null_mut();
+        EnumWindows(
+            Some(find_top_app_window_cb),
+            &mut target as *mut HWND as LPARAM,
+        );
+        if target.is_null() || IsWindow(target) == 0 {
+            return;
+        }
+
+        if mode == "maximize" {
+            ShowWindow(target, SW_MAXIMIZE);
+            return;
+        }
+
+        let mut wa = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut _, 0);
+        let w = (wa.right - wa.left).max(400);
+        let h = (wa.bottom - wa.top).max(300);
+
+        ShowWindow(target, SW_RESTORE);
+        let (x, y, nw, nh) = match mode {
+            "left" => (wa.left, wa.top, w / 2, h),
+            "right" => (wa.left + w / 2, wa.top, w - w / 2, h),
+            "center" => {
+                let cw = (w as f64 * 0.74).round() as i32;
+                let ch = (h as f64 * 0.80).round() as i32;
+                (wa.left + (w - cw) / 2, wa.top + (h - ch) / 2, cw, ch)
+            }
+            _ => return,
+        };
+
+        SetWindowPos(
+            target,
+            std::ptr::null_mut(),
+            x,
+            y,
+            nw,
+            nh,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpotlightApp {
+    pub name: String,
+    pub path: String,
+    pub category: String,
+}
+
+static SPOTLIGHT_INDEX: OnceLock<Vec<SpotlightApp>> = OnceLock::new();
+
+fn collect_shortcuts(dir: &std::path::Path, out: &mut Vec<SpotlightApp>, seen: &mut std::collections::HashSet<String>, depth: u8) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_shortcuts(&path, out, seen, depth + 1);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("lnk"))
+            .unwrap_or(false)
+        {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let lower = stem.to_ascii_lowercase();
+            if lower.contains("uninstall") || lower.contains("readme") || lower.contains("help") {
+                continue;
+            }
+            if seen.insert(lower) {
+                out.push(SpotlightApp {
+                    name: stem.to_string(),
+                    path: path.to_string_lossy().to_string(),
+                    category: "App".to_string(),
+                });
+            }
+        }
+    }
+}
+
+pub fn search_spotlight_apps(query: &str) -> Vec<SpotlightApp> {
+    let index = SPOTLIGHT_INDEX.get_or_init(|| {
+        let mut apps = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Ok(pd) = std::env::var("ProgramData") {
+            let p = std::path::Path::new(&pd).join("Microsoft\\Windows\\Start Menu\\Programs");
+            collect_shortcuts(&p, &mut apps, &mut seen, 0);
+        }
+        if let Ok(ad) = std::env::var("APPDATA") {
+            let p = std::path::Path::new(&ad).join("Microsoft\\Windows\\Start Menu\\Programs");
+            collect_shortcuts(&p, &mut apps, &mut seen, 0);
+        }
+        apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        apps
+    });
+
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return index.iter().take(8).cloned().collect();
+    }
+
+    let mut starts = Vec::new();
+    let mut contains = Vec::new();
+    for app in index {
+        let lower = app.name.to_ascii_lowercase();
+        if lower.starts_with(&q) {
+            starts.push(app.clone());
+        } else if lower.contains(&q) {
+            contains.push(app.clone());
+        }
+    }
+    starts.extend(contains);
+    starts.truncate(8);
+    starts
+}
+
+pub fn launch_file_path(path: &str) {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    unsafe {
+        let verb = wide("open");
+        let file = wide(trimmed);
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
