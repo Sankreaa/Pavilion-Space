@@ -175,6 +175,7 @@ fn start_system_monitor(app: tauri::AppHandle) {
     thread::spawn(move || {
         let mut tick: u64 = 0;
         let mut last_title = String::new();
+        let mut last_net: Option<NetworkStats> = None;
         let mut last_taskbar_fp: Option<u64> = None;
         let mut last_status: Option<system_status::SystemStatus> = None;
         let mut last_media: Option<Option<media::MediaInfo>> = None;
@@ -196,16 +197,19 @@ fn start_system_monitor(app: tauri::AppHandle) {
                 last_title = title;
             }
 
-            // Refresh Wi-Fi SSID & signal every 10s (40 x 250ms)
+            // Refresh Wi-Fi SSID & signal every 10s off-thread so 250ms loop never stalls
             if tick % 40 == 0 {
-                system_status::refresh_wifi();
+                system_status::refresh_wifi_async();
             }
 
             // Network + System status + Media + Taskbar every 1000ms (4 x 250ms)
             if tick % 4 == 0 {
                 let net_state = app.state::<Mutex<NetworkState>>();
                 let stats = sample_network_stats(&net_state);
-                let _ = app.emit("pavilion://network", stats);
+                if last_net != Some(stats) {
+                    let _ = app.emit("pavilion://network", stats);
+                    last_net = Some(stats);
+                }
 
                 let status = system_status::read_system_status();
                 if last_status.as_ref() != Some(&status) {
@@ -261,14 +265,17 @@ fn set_autohide_dock(enabled: bool) -> bool {
 }
 
 #[tauri::command]
-fn set_topbar_expanded(expanded: bool) {
-    let scale = MONITOR_SCALE_MILLI.load(Ordering::Relaxed) as f64 / 1000.0;
+fn set_topbar_expanded(window: tauri::WebviewWindow, expanded: bool) {
+    let hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    let scale = window
+        .scale_factor()
+        .unwrap_or_else(|_| MONITOR_SCALE_MILLI.load(Ordering::Relaxed) as f64 / 1000.0);
     let h = if expanded {
         TOPBAR_EXPANDED_HEIGHT
     } else {
         TOPBAR_HEIGHT
     };
-    shell::set_topbar_height(((h * scale).round() as i32).max(1));
+    shell::set_topbar_height_for_hwnd(hwnd, ((h * scale).round() as i32).max(1));
 }
 
 #[tauri::command]
