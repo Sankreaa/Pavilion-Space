@@ -75,6 +75,34 @@ struct SavedWindowState {
 
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
 static SAVED_WINDOWS: OnceLock<Mutex<HashMap<isize, SavedWindowState>>> = OnceLock::new();
+static ANIMATING_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+
+struct AnimatingGuard(isize);
+
+impl AnimatingGuard {
+    fn try_acquire(hwnd: isize) -> Option<Self> {
+        let set = ANIMATING_HWNDS.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut guard = match set.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.insert(hwnd) {
+            Some(Self(hwnd))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for AnimatingGuard {
+    fn drop(&mut self) {
+        if let Some(set) = ANIMATING_HWNDS.get() {
+            if let Ok(mut guard) = set.lock() {
+                guard.remove(&self.0);
+            }
+        }
+    }
+}
 
 #[inline]
 fn wide(text: &str) -> Vec<u16> {
@@ -560,7 +588,12 @@ impl Drop for LayeredFadeGuard {
 
 /// Smoothly shrinks, slides, and fades a window into its dock icon (macOS Scale + Fade effect).
 fn animate_minimize(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
+    let Some(_anim_guard) = AnimatingGuard::try_acquire(raw_hwnd) else {
+        return;
+    };
+
     thread::spawn(move || unsafe {
+        let _anim_guard = _anim_guard;
         let handle = raw_hwnd as HWND;
         if IsWindow(handle) == 0 {
             return;
@@ -579,6 +612,8 @@ fn animate_minimize(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
         let was_maximized = IsZoomed(handle) != 0;
         let store = SAVED_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(mut guard) = store.lock() {
+            // Prune closed windows to avoid unbounded map growth over long uptime
+            guard.retain(|&h, _| IsWindow(h as HWND) != 0);
             guard.insert(
                 raw_hwnd,
                 SavedWindowState {
@@ -620,6 +655,9 @@ fn animate_minimize(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
         let end_y = icon_y as f64 - end_h;
 
         for step in 1..=ANIM_FRAMES {
+            if IsWindow(handle) == 0 {
+                return;
+            }
             let t = step as f64 / ANIM_FRAMES as f64;
             let eased = t * t * t; // ease-in cubic: accelerates cleanly into dock
             let alpha = ((1.0 - t * t) * 255.0).clamp(0.0, 255.0).round() as u8;
@@ -654,7 +692,12 @@ fn animate_minimize(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
 
 /// Smoothly expands, lifts, and fades in a minimized window out of its dock icon.
 fn animate_restore(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
+    let Some(_anim_guard) = AnimatingGuard::try_acquire(raw_hwnd) else {
+        return;
+    };
+
     thread::spawn(move || unsafe {
+        let _anim_guard = _anim_guard;
         let handle = raw_hwnd as HWND;
         if IsWindow(handle) == 0 {
             return;
@@ -704,6 +747,9 @@ fn animate_restore(raw_hwnd: isize, icon_x: i32, icon_y: i32) {
         );
 
         for step in 1..=ANIM_FRAMES {
+            if IsWindow(handle) == 0 {
+                return;
+            }
             let t = step as f64 / ANIM_FRAMES as f64;
             let eased = 1.0 - (1.0 - t).powi(3); // ease-out cubic: brisk pop-out & gentle settle
             let fade_in = 1.0 - (1.0 - t) * (1.0 - t); // ease-out quad: crisp fade-in
