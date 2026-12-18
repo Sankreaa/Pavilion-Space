@@ -178,14 +178,28 @@ pub fn add_secondary_topbar(hwnd: isize, x: i32, y: i32, width: i32, height: i32
     move_window(&target);
 }
 
-/// Temporarily expands/collapses the primary top bar window height so dropdowns & popovers render cleanly.
-pub fn set_topbar_height(height_phys: i32) {
+/// Temporarily expands/collapses the calling top bar (primary or secondary monitor) for popovers.
+pub fn set_topbar_height_for_hwnd(hwnd: isize, height_phys: i32) {
+    let clamped = height_phys.max(1);
     if let Ok(mut guard) = TOPBAR_TARGET.lock() {
         if let Some(target) = guard.as_mut() {
-            target.height = height_phys.max(1);
-            let copy = *target;
-            drop(guard);
-            move_window(©);
+            if hwnd == 0 || target.hwnd == hwnd {
+                target.height = clamped;
+                let copy = *target;
+                drop(guard);
+                move_window(&copy);
+                return;
+            }
+        }
+    }
+    if hwnd != 0 {
+        if let Ok(mut guard) = EXTRA_TOPBARS.lock() {
+            if let Some(target) = guard.iter_mut().find(|t| t.hwnd == hwnd) {
+                target.height = clamped;
+                let copy = *target;
+                drop(guard);
+                move_window(&copy);
+            }
         }
     }
 }
