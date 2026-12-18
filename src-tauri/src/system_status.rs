@@ -1,9 +1,11 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::mem::zeroed;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
@@ -57,7 +59,12 @@ struct CachedWifi {
 }
 
 static WIFI_CACHE: OnceLock<Mutex<CachedWifi>> = OnceLock::new();
+static WIFI_REFRESHING: AtomicBool = AtomicBool::new(false);
 static SYS_MONITOR: OnceLock<Mutex<Option<System>>> = OnceLock::new();
+
+thread_local! {
+    static AUDIO_ENUMERATOR: RefCell<Option<IMMDeviceEnumerator>> = const { RefCell::new(None) };
+}
 
 #[inline]
 fn wide(text: &str) -> Vec<u16> {
@@ -79,13 +86,34 @@ fn read_battery() -> (Option<u8>, bool) {
     }
 }
 
-fn default_audio_endpoint() -> Option<IAudioEndpointVolume> {
+fn audio_enumerator() -> Option<IMMDeviceEnumerator> {
+    if let Some(cached) = AUDIO_ENUMERATOR.with(|cell| cell.borrow().clone()) {
+        return Some(cached);
+    }
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
-        device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()
+        AUDIO_ENUMERATOR.with(|cell| {
+            *cell.borrow_mut() = Some(enumerator.clone());
+        });
+        Some(enumerator)
+    }
+}
+
+fn default_audio_endpoint() -> Option<IAudioEndpointVolume> {
+    let enumerator = audio_enumerator()?;
+    unsafe {
+        match enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
+            Ok(device) => device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok(),
+            Err(_) => {
+                // Reset cached enumerator in case the Windows Audio service restarted
+                AUDIO_ENUMERATOR.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+                None
+            }
+        }
     }
 }
 
@@ -103,7 +131,7 @@ fn read_volume() -> (u8, bool) {
     }
 }
 
-/// Refreshes Wi-Fi SSID and signal strength (call periodically, e.g. every 10s).
+/// Refreshes Wi-Fi SSID and signal strength synchronously.
 pub fn refresh_wifi() {
     let output = Command::new("netsh")
         .args(["wlan", "show", "interfaces"])
@@ -138,6 +166,17 @@ pub fn refresh_wifi() {
         guard.ssid = ssid;
         guard.signal = signal;
     }
+}
+
+/// Spawns a non-overlapping background thread for `netsh` so the 250ms monitor loop never stalls.
+pub fn refresh_wifi_async() {
+    if WIFI_REFRESHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        refresh_wifi();
+        WIFI_REFRESHING.store(false, Ordering::SeqCst);
+    });
 }
 
 fn cached_wifi() -> (Option<String>, Option<u8>) {
@@ -319,7 +358,7 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
             let exe = std::env::current_exe()
                 .map_err(|e| format!("Could not resolve current exe: {e}"))?;
             let quoted = format!("\"{}\"", exe.to_string_lossy());
-            let wide_val = wide("ed);
+            let wide_val = wide(&quoted);
             let byte_len = (wide_val.len() * 2) as u32;
             RegSetValueExW(
                 hkey,
