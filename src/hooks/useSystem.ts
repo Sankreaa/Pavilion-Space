@@ -42,6 +42,7 @@ export interface MediaInfo {
   playing: boolean;
   position_secs?: number | null;
   duration_secs?: number | null;
+  thumbnail?: string | null;
 }
 
 export type MediaAction = "play_pause" | "next" | "prev";
@@ -646,6 +647,14 @@ export async function getBrightness(): Promise<number | null> {
 }
 
 let _brightTimer: number | null = null;
+export async function getSystemStatus(): Promise<SystemStatus | null> {
+  try {
+    return await invoke<SystemStatus>("get_system_status");
+  } catch {
+    return null;
+  }
+}
+
 export function setBrightness(percent: number): void {
   if (!isTauri()) return;
   const val = Math.max(0, Math.min(100, Math.round(percent)));
@@ -755,6 +764,7 @@ export interface PavilionPrefs {
   dockIconPx: number;
   dockMaxZoomPx: number;
   defaultApps: DockDefaultApps;
+  animationFps: number;
 }
 
 export const PAVILION_ACCENTS = [
@@ -815,6 +825,7 @@ export const DEFAULT_PAVILION_PREFS: PavilionPrefs = {
     music: "",
     editor: "",
   },
+  animationFps: 0,
 };
 
 const PREFS_KEY = "pavilion_prefs_v1";
@@ -1027,6 +1038,35 @@ export function readPavilionPrefs(): PavilionPrefs {
         typeof parsed.showWeekday === "boolean"
           ? parsed.showWeekday
           : DEFAULT_PAVILION_PREFS.showWeekday,
+      dockTriggerMode:
+        parsed.dockTriggerMode === "hover" || parsed.dockTriggerMode === "dodge" || parsed.dockTriggerMode === "always"
+          ? parsed.dockTriggerMode
+          : DEFAULT_PAVILION_PREFS.dockTriggerMode,
+      dockHideDelayMs:
+        typeof parsed.dockHideDelayMs === "number" && Number.isFinite(parsed.dockHideDelayMs)
+          ? Math.max(150, Math.min(1500, Math.round(parsed.dockHideDelayMs)))
+          : DEFAULT_PAVILION_PREFS.dockHideDelayMs,
+      dockIconPx:
+        typeof parsed.dockIconPx === "number" && Number.isFinite(parsed.dockIconPx)
+          ? Math.max(28, Math.min(56, Math.round(parsed.dockIconPx)))
+          : DEFAULT_PAVILION_PREFS.dockIconPx,
+      dockMaxZoomPx:
+        typeof parsed.dockMaxZoomPx === "number" && Number.isFinite(parsed.dockMaxZoomPx)
+          ? Math.max(40, Math.min(76, Math.round(parsed.dockMaxZoomPx)))
+          : DEFAULT_PAVILION_PREFS.dockMaxZoomPx,
+      defaultApps: {
+        browser: typeof parsed.defaultApps?.browser === "string" ? parsed.defaultApps.browser : "",
+        files: typeof parsed.defaultApps?.files === "string" ? parsed.defaultApps.files : "",
+        terminal: typeof parsed.defaultApps?.terminal === "string" ? parsed.defaultApps.terminal : "",
+        music: typeof parsed.defaultApps?.music === "string" ? parsed.defaultApps.music : "",
+        editor: typeof parsed.defaultApps?.editor === "string" ? parsed.defaultApps.editor : "",
+      },
+      animationFps:
+        typeof parsed.animationFps === "number" && Number.isFinite(parsed.animationFps)
+          ? parsed.animationFps === 0
+            ? 0
+            : Math.max(30, Math.min(240, Math.round(parsed.animationFps)))
+          : DEFAULT_PAVILION_PREFS.animationFps,
     };
   } catch {
     return DEFAULT_PAVILION_PREFS;
@@ -1060,6 +1100,11 @@ export function setDockShowDelayMs(ms: number): void {
 export function setDockHideDelayMs(ms: number): void {
   if (!isTauri()) return;
   void invoke<number>("set_dock_hide_delay_ms", { ms }).catch(() => {});
+}
+
+export function setAnimationFps(fps: number): void {
+  const val = fps === 0 ? 0 : Math.max(30, Math.min(240, Math.round(fps)));
+  void invoke("set_animation_fps", { fps: val }).catch(() => {});
 }
 
 export function setDockTriggerMode(mode: DockTriggerMode): void {
@@ -1180,6 +1225,9 @@ export function usePavilionPrefs(): [
       if (typeof patch.dockTriggerMode === "string") {
         setDockTriggerMode(patch.dockTriggerMode);
       }
+      if (typeof patch.animationFps === "number") {
+        setAnimationFps(patch.animationFps);
+      }
       if (typeof patch.dockFollowCursor === "boolean") {
         setDockFollowCursor(patch.dockFollowCursor);
       }
@@ -1195,6 +1243,7 @@ export function usePavilionPrefs(): [
     setDockShowDelayMs(DEFAULT_PAVILION_PREFS.dockShowDelayMs);
     setDockHideDelayMs(DEFAULT_PAVILION_PREFS.dockHideDelayMs);
     setDockTriggerMode(DEFAULT_PAVILION_PREFS.dockTriggerMode);
+    setAnimationFps(DEFAULT_PAVILION_PREFS.animationFps);
     setDockFollowCursor(DEFAULT_PAVILION_PREFS.dockFollowCursor);
   };
 
@@ -1642,6 +1691,33 @@ export interface DisplayInfo {
   y: number;
   scaleFactor: number;
   isPrimary: boolean;
+  refreshHz?: number;
+  availableHz?: number[];
+  orientation?: number;
+}
+
+export async function setDisplayRefreshRate(deviceName: string, hz: number): Promise<boolean> {
+  try {
+    await invoke("set_display_refresh_rate", { deviceName, hz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function setDisplayOrientation(deviceName: string, orientation: number): Promise<boolean> {
+  try {
+    await invoke("set_display_orientation", { deviceName, orientation });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function identifyDisplays(): Promise<void> {
+  try {
+    await invoke("identify_displays");
+  } catch {}
 }
 
 export async function getDisplays(): Promise<DisplayInfo[]> {

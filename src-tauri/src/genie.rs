@@ -598,7 +598,7 @@ where
             cy: canvas_h,
         };
 
-        let _is_large_canvas = (canvas_w as i64 * canvas_h as i64) > 1_000_000;
+        let is_large_canvas = (canvas_w as i64 * canvas_h as i64) > 1_000_000;
         let mut prev_y_start: i32 = 0;
         let mut prev_y_end: i32 = -1;
         let mut first_hook_fired = false;

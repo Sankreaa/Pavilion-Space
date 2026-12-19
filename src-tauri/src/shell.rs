@@ -1206,13 +1206,13 @@ pub fn start_dock_clickthrough(
 
             let cursor_idle = cursor_idle_since.elapsed() >= Duration::from_millis(400);
             let sleep_ms = if fullscreen {
-                250
+                280
             } else if cursor_idle && !inside_pill && !near_pill && !at_bottom_edge && !menu_open {
-                180
+                220
             } else if !visible && !near_pill && !at_bottom_edge && !menu_open {
-                90
+                95
             } else {
-                16
+                8
             };
             thread::sleep(Duration::from_millis(sleep_ms));
         }
@@ -1826,27 +1826,7 @@ static WIN_DOWN_VK: AtomicU32 = AtomicU32::new(0);
 static WIN_DOWN_EXT: AtomicBool = AtomicBool::new(false);
 static WIN_HOOK_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 static WIN_HOOK_STARTED: AtomicBool = AtomicBool::new(false);
-static WIN_LOG_TX: OnceLock<std::sync::mpsc::SyncSender<String>> = OnceLock::new();
 
-fn log_winkey(msg: String) {
-    let tx = WIN_LOG_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(128);
-        thread::Builder::new()
-            .name("pavilion-winkey-log".into())
-            .spawn(move || {
-                use std::io::Write;
-                let path = std::env::temp_dir().join("pavilion-winkey.log");
-                while let Ok(line) = rx.recv() {
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                        let _ = writeln!(f, "{line}");
-                    }
-                }
-            })
-            .ok();
-        tx
-    });
-    let _ = tx.try_send(msg);
-}
 
 /// Immediately hides Windows 11's native StartMenuExperienceHost overlay if it popped up
 /// despite the low-level Win-key hook (e.g. Windows 11 24H2/25H2 or third-party hook chains).
@@ -1883,8 +1863,7 @@ pub fn dismiss_native_start_menu() -> bool {
         EnumWindows(Some(enum_cb), (&mut dismissed as *mut bool) as LPARAM);
     }
     if dismissed {
-        log_winkey("dismiss_native_start_menu=HIDDEN".to_string());
-    }
+}
     dismissed
 }
 
@@ -1928,19 +1907,7 @@ unsafe extern "system" fn win_key_hook_proc(
             let bypass = !en || (fs && !sm);
 
             if is_win {
-                log_winkey(format!(
-                    "pt_evt msg=0x{:X} vk=0x{:X} flags=0x{:X} en={} fs={} sm={} bypass={} wd={} wc={}",
-                    msg,
-                    vk,
-                    kb.flags,
-                    en,
-                    fs,
-                    sm,
-                    bypass,
-                    WIN_DOWN.load(Ordering::Relaxed),
-                    WIN_COMBO.load(Ordering::Relaxed),
-                ));
-            }
+}
 
             if bypass {
                 WIN_DOWN.store(false, Ordering::SeqCst);
@@ -2010,13 +1977,11 @@ pub fn start_win_key_hook(app: tauri::AppHandle) {
             let hmod = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
             let hook: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_key_hook_proc), hmod, 0);
             if hook.is_null() {
-                log_winkey("SetWindowsHookExW FAILED (null)".to_string());
-                WIN_HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+WIN_HOOK_THREAD_ID.store(0, Ordering::SeqCst);
                 WIN_HOOK_STARTED.store(false, Ordering::SeqCst);
                 return;
             }
-            log_winkey("SetWindowsHookExW OK".to_string());
-            let mut msg: MSG = std::mem::zeroed();
+let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);

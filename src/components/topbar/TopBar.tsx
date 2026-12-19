@@ -699,7 +699,16 @@ export function TopBar() {
               title={media.artist ? `${media.title} — ${media.artist}` : media.title}
               onClick={(e) => togglePanel("media", e)}
             >
-              <Music size={12} strokeWidth={2.3} className="topbar__media-icon" />
+              {media.thumbnail ? (
+                <img
+                  src={media.thumbnail}
+                  alt=""
+                  className="topbar__media-thumb"
+                  draggable={false}
+                />
+              ) : (
+                <Music size={12} strokeWidth={2.3} className="topbar__media-icon" />
+              )}
               <span className="topbar__media-text">
                 {media.title}
                 {media.artist ? ` — ${media.artist}` : ""}
@@ -863,14 +872,26 @@ export function TopBar() {
                   {media.playing ? t.playing : t.paused}
                 </span>
               </div>
-              <div className="topbar-media__title" title={media.title}>
-                {media.title}
-              </div>
-              {media.artist && (
-                <div className="topbar-media__artist" title={media.artist}>
-                  {media.artist}
+              <div className="topbar-media__hero">
+                {media.thumbnail && (
+                  <img
+                    src={media.thumbnail}
+                    alt=""
+                    className="topbar-media__cover"
+                    draggable={false}
+                  />
+                )}
+                <div className="topbar-media__meta">
+                  <div className="topbar-media__title" title={media.title}>
+                    {media.title}
+                  </div>
+                  {media.artist && (
+                    <div className="topbar-media__artist" title={media.artist}>
+                      {media.artist}
+                    </div>
+                  )}
                 </div>
-              )}
+              </div>
               {typeof media.duration_secs === "number" && media.duration_secs > 0 && (
                 <div className="topbar-media__progress">
                   <div className="topbar-media__bar">

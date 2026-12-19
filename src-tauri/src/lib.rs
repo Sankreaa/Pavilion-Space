@@ -1221,9 +1221,11 @@ struct DisplayInfo {
     scale_factor: f64,
     is_primary: bool,
     refresh_hz: u32,
+    available_hz: Vec<u32>,
+    orientation: u32,
 }
 
-fn query_monitor_refresh_hz(dev_name: &str) -> u32 {
+fn query_monitor_display_details(dev_name: &str, cur_w: u32, cur_h: u32) -> (u32, Vec<u32>, u32) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
@@ -1232,15 +1234,205 @@ fn query_monitor_refresh_hz(dev_name: &str) -> u32 {
         dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
         let wide: Vec<u16> = OsStr::new(dev_name).encode_wide().chain(std::iter::once(0)).collect();
         let ok = EnumDisplaySettingsW(wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm);
-        if ok != 0 && dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 360 {
-            return dm.dmDisplayFrequency;
+        let (cur_hz, cur_orient, target_w, target_h) = if ok != 0 {
+            let hz = if dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 360 {
+                dm.dmDisplayFrequency
+            } else {
+                60
+            };
+            let orient = dm.Anonymous1.Anonymous2.dmDisplayOrientation;
+            (hz, orient, dm.dmPelsWidth.max(cur_w), dm.dmPelsHeight.max(cur_h))
+        } else {
+            (60, 0, cur_w, cur_h)
+        };
+
+        let mut hz_list: Vec<u32> = Vec::new();
+        let mut mode_idx: u32 = 0;
+        loop {
+            let mut m: DEVMODEW = std::mem::zeroed();
+            m.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if EnumDisplaySettingsW(wide.as_ptr(), mode_idx, &mut m) == 0 {
+                break;
+            }
+            mode_idx += 1;
+            if mode_idx > 2048 {
+                break;
+            }
+            if m.dmPelsWidth == target_w
+                && m.dmPelsHeight == target_h
+                && m.dmDisplayFrequency >= 30
+                && m.dmDisplayFrequency <= 360
+                && !hz_list.contains(&m.dmDisplayFrequency)
+            {
+                hz_list.push(m.dmDisplayFrequency);
+            }
         }
-        let ok_primary = EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm);
-        if ok_primary != 0 && dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 360 {
-            return dm.dmDisplayFrequency;
+        if !hz_list.contains(&cur_hz) {
+            hz_list.push(cur_hz);
         }
-        60
+        hz_list.sort_by(|a, b| b.cmp(a));
+        (cur_hz, hz_list, cur_orient)
     }
+}
+
+#[tauri::command]
+fn set_display_refresh_rate(device_name: String, hz: u32) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Graphics::Gdi::{
+        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_UPDATEREGISTRY, DEVMODEW,
+        DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS,
+    };
+    let clamped = hz.clamp(30, 360);
+    unsafe {
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        let wide: Vec<u16> = OsStr::new(&device_name).encode_wide().chain(std::iter::once(0)).collect();
+        if EnumDisplaySettingsW(wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) == 0 {
+            return Err("Failed to query display settings".to_string());
+        }
+        dm.dmDisplayFrequency = clamped;
+        dm.dmFields = DM_DISPLAYFREQUENCY;
+        let res = ChangeDisplaySettingsExW(
+            wide.as_ptr(),
+            &dm,
+            std::ptr::null_mut(),
+            CDS_UPDATEREGISTRY,
+            std::ptr::null(),
+        );
+        if res == DISP_CHANGE_SUCCESSFUL {
+            Ok(())
+        } else {
+            Err(format!("Display change failed (code {res})"))
+        }
+    }
+}
+
+#[tauri::command]
+fn set_display_orientation(device_name: String, orientation: u32) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Graphics::Gdi::{
+        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_UPDATEREGISTRY, DEVMODEW,
+        DISP_CHANGE_SUCCESSFUL, DM_DISPLAYORIENTATION, DM_PELSHEIGHT, DM_PELSWIDTH,
+        ENUM_CURRENT_SETTINGS,
+    };
+    if orientation > 3 {
+        return Err("Invalid orientation".to_string());
+    }
+    unsafe {
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        let wide: Vec<u16> = OsStr::new(&device_name).encode_wide().chain(std::iter::once(0)).collect();
+        if EnumDisplaySettingsW(wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) == 0 {
+            return Err("Failed to query display settings".to_string());
+        }
+        let cur_orient = dm.Anonymous1.Anonymous2.dmDisplayOrientation;
+        if (cur_orient % 2) != (orientation % 2) {
+            std::mem::swap(&mut dm.dmPelsWidth, &mut dm.dmPelsHeight);
+        }
+        dm.Anonymous1.Anonymous2.dmDisplayOrientation = orientation;
+        dm.dmFields = DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT;
+        let res = ChangeDisplaySettingsExW(
+            wide.as_ptr(),
+            &dm,
+            std::ptr::null_mut(),
+            CDS_UPDATEREGISTRY,
+            std::ptr::null(),
+        );
+        if res == DISP_CHANGE_SUCCESSFUL {
+            Ok(())
+        } else {
+            Err(format!("Orientation change failed (code {res})"))
+        }
+    }
+}
+
+#[tauri::command]
+fn identify_displays(app: tauri::AppHandle) {
+    let Ok(monitors) = app.available_monitors() else {
+        return;
+    };
+    let rects: Vec<(usize, i32, i32, i32, i32)> = monitors
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let p = m.position();
+            let s = m.size();
+            (i + 1, p.x, p.y, s.width as i32, s.height as i32)
+        })
+        .collect();
+    std::thread::spawn(move || {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW, FillRect,
+            GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, DT_CENTER,
+            DT_SINGLELINE, DT_VCENTER, TRANSPARENT,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, ShowWindow, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        };
+        let cls: Vec<u16> = OsStr::new("STATIC").encode_wide().chain(std::iter::once(0)).collect();
+        let mut hwnds: Vec<HWND> = Vec::new();
+        let badge_w = 136;
+        let badge_h = 110;
+        unsafe {
+            for (num, mx, my, _mw, mh) in rects {
+                let bx = mx + 36;
+                let by = my + mh - badge_h - 68;
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    cls.as_ptr(),
+                    std::ptr::null(),
+                    WS_POPUP,
+                    bx,
+                    by,
+                    badge_w,
+                    badge_h,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                );
+                if hwnd.is_null() {
+                    continue;
+                }
+                let rgn = CreateRoundRectRgn(0, 0, badge_w, badge_h, 24, 24);
+                if !rgn.is_null() {
+                    SetWindowRgn(hwnd, rgn, 1);
+                }
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let hdc = GetDC(hwnd);
+                if !hdc.is_null() {
+                    let rc = RECT { left: 0, top: 0, right: badge_w, bottom: badge_h };
+                    let bg = CreateSolidBrush(0x0024_1A16);
+                    FillRect(hdc, &rc, bg);
+                    DeleteObject(bg as _);
+                    let font_name: Vec<u16> = OsStr::new("Segoe UI").encode_wide().chain(std::iter::once(0)).collect();
+                    let font = CreateFontW(
+                        58, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 5, 0, font_name.as_ptr(),
+                    );
+                    let old_font = SelectObject(hdc, font as _);
+                    SetBkMode(hdc, TRANSPARENT as i32);
+                    SetTextColor(hdc, 0x00FF_FFFF);
+                    let mut label: Vec<u16> = OsStr::new(&num.to_string()).encode_wide().collect();
+                    let mut trc = rc;
+                    DrawTextW(hdc, label.as_mut_ptr(), label.len() as i32, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    SelectObject(hdc, old_font);
+                    DeleteObject(font as _);
+                    ReleaseDC(hwnd, hdc);
+                }
+                hwnds.push(hwnd);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1800));
+            for h in hwnds {
+                DestroyWindow(h);
+            }
+        }
+    });
 }
 
 #[tauri::command]
@@ -1263,6 +1455,8 @@ fn get_displays(app: tauri::AppHandle) -> Vec<DisplayInfo> {
                 .cloned()
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or_else(|| format!("Display {}", i + 1));
+            let (refresh_hz, available_hz, orientation) =
+                query_monitor_display_details(&name, sz.width, sz.height);
             DisplayInfo {
                 id: i + 1,
                 name,
@@ -1272,7 +1466,9 @@ fn get_displays(app: tauri::AppHandle) -> Vec<DisplayInfo> {
                 y: pos.y,
                 scale_factor: m.scale_factor(),
                 is_primary,
-                refresh_hz: query_monitor_refresh_hz(&name),
+                refresh_hz,
+                available_hz,
+                orientation,
             }
         })
         .collect()
@@ -1848,6 +2044,9 @@ pub fn run() {
             get_start_menu_profile,
             get_path_icons,
             get_displays,
+            set_display_refresh_rate,
+            set_display_orientation,
+            identify_displays,
             open_user_folder,
             power_action,
             open_japanese_window,

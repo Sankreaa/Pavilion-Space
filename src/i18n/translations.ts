@@ -206,6 +206,20 @@ export interface Translations {
   dockDefaultEditorDesc: string;
   dockDefaultAuto: string;
   dockDefaultManual: string;
+  displayRefreshLabel: string;
+  animationFpsLabel: string;
+  animationFpsDesc: string;
+  animationFpsAuto: string;
+  displayIdentifyBtn: string;
+  displayClickHint: string;
+  displayOrientationLabel: string;
+  displayOrientLandscape: string;
+  displayOrientPortrait: string;
+  displayOrientLandscapeFlip: string;
+  displayOrientPortraitFlip: string;
+  displayBrightnessLabel: string;
+  displayNightLightBtn: string;
+  displayHdrBtn: string;
   tabDisplay: string;
   displaySubtitle: string;
   displayRefreshBtn: string;
@@ -584,6 +598,20 @@ export const TRANSLATIONS: Record<PavilionLang, Translations> = {
     dockDefaultEditorDesc: "Choose your preferred note or code editor",
     dockDefaultAuto: "Automatic (System)",
     dockDefaultManual: "Not set (System)",
+    displayRefreshLabel: "Refresh Rate",
+    animationFpsLabel: "Animation FPS",
+    animationFpsDesc: "Match your monitor refresh rate automatically or lock to a target FPS",
+    animationFpsAuto: "Auto (Monitor Hz)",
+    displayIdentifyBtn: "Identify",
+    displayClickHint: "Click a monitor above to inspect or adjust its refresh rate and orientation",
+    displayOrientationLabel: "Orientation",
+    displayOrientLandscape: "Landscape",
+    displayOrientPortrait: "Portrait",
+    displayOrientLandscapeFlip: "Landscape (Flipped)",
+    displayOrientPortraitFlip: "Portrait (Flipped)",
+    displayBrightnessLabel: "Screen Brightness",
+    displayNightLightBtn: "Night Light",
+    displayHdrBtn: "HDR & Color",
     tabDisplay: "Display",
     displaySubtitle: "Detected monitors, resolution, DPI scaling, & layout",
     displayRefreshBtn: "Refresh",
@@ -960,6 +988,20 @@ export const TRANSLATIONS: Record<PavilionLang, Translations> = {
     dockDefaultEditorDesc: "Pilih editor catatan atau kode favoritmu",
     dockDefaultAuto: "Otomatis (Sistem)",
     dockDefaultManual: "Belum diatur (Manual)",
+    displayRefreshLabel: "Refresh Rate",
+    animationFpsLabel: "FPS Animasi",
+    animationFpsDesc: "Ikuti refresh rate monitor secara otomatis atau pilih target FPS",
+    animationFpsAuto: "Otomatis (Hz Monitor)",
+    displayIdentifyBtn: "Identifikasi",
+    displayClickHint: "Klik salah satu layar di atas untuk melihat detail, ubah refresh rate, atau rotasi",
+    displayOrientationLabel: "Orientasi Layar",
+    displayOrientLandscape: "Lanskap",
+    displayOrientPortrait: "Potret",
+    displayOrientLandscapeFlip: "Lanskap (Terbalik)",
+    displayOrientPortraitFlip: "Potret (Terbalik)",
+    displayBrightnessLabel: "Kecerahan Layar",
+    displayNightLightBtn: "Night Light",
+    displayHdrBtn: "HDR & Warna",
     tabDisplay: "Layar",
     displaySubtitle: "Monitor terdeteksi, resolusi, skala DPI, & tata letak",
     displayRefreshBtn: "Muat ulang",
@@ -1336,6 +1378,20 @@ export const TRANSLATIONS: Record<PavilionLang, Translations> = {
     dockDefaultEditorDesc: "\u4f7f\u7528\u3059\u308b\u30a8\u30c7\u30a3\u30bf\u3092\u9078\u629e",
     dockDefaultAuto: "\u81ea\u52d5 (\u30b7\u30b9\u30c6\u30e0)",
     dockDefaultManual: "\u672a\u8a2d\u5b9a (\u624b\u52d5)",
+    displayRefreshLabel: "\u30ea\u30d5\u30ec\u30c3\u30b7\u30e5\u30ec\u30fc\u30c8",
+    animationFpsLabel: "\u30a2\u30cb\u30e1\u30fc\u30b7\u30e7\u30f3 FPS",
+    animationFpsDesc: "\u30e2\u30cb\u30bf\u30fc\u306e\u30ea\u30d5\u30ec\u30c3\u30b7\u30e5\u30ec\u30fc\u30c8\u306b\u81ea\u52d5\u540c\u671f\u3001\u307e\u305f\u306f\u56fa\u5b9aFPS\u3092\u6307\u5b9a",
+    animationFpsAuto: "\u81ea\u52d5 (\u30e2\u30cb\u30bf\u30fcHz)",
+    displayIdentifyBtn: "\u8b58\u5225",
+    displayClickHint: "\u4e0a\u306e\u30c7\u30a3\u30b9\u30d7\u30ec\u30a4\u3092\u30af\u30ea\u30c3\u30af\u3057\u3066\u30ea\u30d5\u30ec\u30c3\u30b7\u30e5\u30ec\u30fc\u30c8\u3084\u5411\u304d\u3092\u8a2d\u5b9a",
+    displayOrientationLabel: "\u753b\u9762\u306e\u5411\u304d",
+    displayOrientLandscape: "\u6a2a",
+    displayOrientPortrait: "\u7e26",
+    displayOrientLandscapeFlip: "\u6a2a (\u53cd\u8ee2)",
+    displayOrientPortraitFlip: "\u7e26 (\u53cd\u8ee2)",
+    displayBrightnessLabel: "\u753b\u9762\u306e\u660e\u308b\u3055",
+    displayNightLightBtn: "\u591c\u9593\u30e2\u30fc\u30c9",
+    displayHdrBtn: "HDR \u3068\u30ab\u30e9\u30fc",
     tabDisplay: "ディスプレイ",
     displaySubtitle: "検出されたモニター、解像度、DPIスケール、配置",
     displayRefreshBtn: "更新",
@@ -1712,6 +1768,20 @@ export const TRANSLATIONS: Record<PavilionLang, Translations> = {
     dockDefaultEditorDesc: "\uc120\ud638\ud558\ub294 \uba54\ubaa8 \ub610\ub294 \ucf54\ub4dc \ud3b8\uc9d1\uae30 \uc120\ud0dd",
     dockDefaultAuto: "\uc790\ub3d9 (\uc2dc\uc2a4\ud15c)",
     dockDefaultManual: "\ubbf8\uc124\uc815 (\uc218\ub3d9)",
+    displayRefreshLabel: "\uc8fc\uc0ac\uc728",
+    animationFpsLabel: "\uc560\ub2c8\uba54\uc774\uc158 FPS",
+    animationFpsDesc: "\ubaa8\ub2c8\ud130 \uc8fc\uc0ac\uc728\uc5d0 \uc790\ub3d9\uc73c\ub85c \ub9de\ucd94\uac70\ub098 \ubaa9\ud45c FPS\ub97c \uc120\ud0dd\ud569\ub2c8\ub2e4",
+    animationFpsAuto: "\uc790\ub3d9 (\ubaa8\ub2c8\ud130 Hz)",
+    displayIdentifyBtn: "\uc2dd\ubcc4",
+    displayClickHint: "\uc704 \ubaa8\ub2c8\ud130\ub97c \ud074\ub9ad\ud574 \uc8fc\uc0ac\uc728\uacfc \ud654\uba74 \ubc29\ud5a5\uc744 \uc870\uc808\ud558\uc138\uc694",
+    displayOrientationLabel: "\ud654\uba74 \ubc29\ud5a5",
+    displayOrientLandscape: "\uac00\ub85c",
+    displayOrientPortrait: "\uc138\ub85c",
+    displayOrientLandscapeFlip: "\uac00\ub85c (\ubc18\uc804)",
+    displayOrientPortraitFlip: "\uc138\ub85c (\ubc18\uc804)",
+    displayBrightnessLabel: "\ud654\uba74 \ubc1d\uae30",
+    displayNightLightBtn: "\uc57c\uac04 \ubaa8\ub4dc",
+    displayHdrBtn: "HDR \ubc0f \uc0c9\uc0c1",
     tabDisplay: "디스플레이",
     displaySubtitle: "감지된 모니터, 해상도, DPI 배율 및 배치",
     displayRefreshBtn: "새로고침",

@@ -118,12 +118,6 @@ const PREVIEW_DOCK_APPS: StaticDockApp[] = [
   { id: "trash", label: "Recycle Bin", icon: <TrashIcon /> },
 ];
 
-const MAG_TRANSFORMS: Record<number, string> = {
-  0: "translateY(-8px) scale(1.32)",
-  1: "translateY(-4px) scale(1.15)",
-  2: "translateY(-1px) scale(1.05)",
-};
-
 function animClassFor(anim: ActiveAnim | null, id: string): string {
   if (!anim || anim.id !== id) return "";
   if (anim.kind === "minimize") return " is-minimizing";

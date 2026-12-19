@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Palette, RotateCcw, Sliders, Cpu, Power, Keyboard, Monitor, RefreshCw, Search, X } from "lucide-react";
+import { Palette, RotateCcw, Sliders, Cpu, Power, Keyboard, Monitor, RefreshCw, Search, X, PanelBottom, Globe, Folder, Terminal, Music, FileCode, Clock, Maximize2, LayoutGrid } from "lucide-react";
 import { PAVILION_LANGUAGES, getTranslations } from "../../i18n/translations";
 import {
   DEFAULT_PAVILION_PREFS,
@@ -13,6 +13,9 @@ import {
   setAutohideDock,
   setAutostart,
   setDockShowDelayMs,
+  setDockHideDelayMs,
+  setDockTriggerMode,
+  setAnimationFps,
   setDockFollowCursor,
   setWinKeyHookEnabled,
   exportPavilionBackup,
@@ -23,6 +26,11 @@ import {
   setMergeTitlebarEnabled,
   getAppVersion,
   getDisplays,
+  setDisplayRefreshRate,
+  setDisplayOrientation,
+  identifyDisplays,
+  getBrightness,
+  setBrightness,
   getWindowsAccentColor,
   openExternalUrl,
   setSpotlightHotkey,
@@ -32,12 +40,13 @@ import {
   formatBytes,
   usePavilionPrefs,
   type DisplayInfo,
+  type DockTriggerMode,
   type PavilionTheme,
   type SpotlightHotkeyCombo,
   type TopbarScale,
 } from "../../hooks/useSystem";
 
-type TabId = "general" | "appearance" | "display" | "shortcuts" | "system";
+type TabId = "general" | "dock" | "appearance" | "display" | "shortcuts" | "system";
 
 const THEME_PRESETS: Array<{ id: string; label: string; theme: PavilionTheme; accent: string; opacity: number }> = [
   { id: "frost", label: "Frost Glass", theme: "glass", accent: "#60a5fa", opacity: 84 },
@@ -64,12 +73,20 @@ export function SettingsWindow() {
   const [tuckInput, setTuckInput] = useState("");
   const [displays, setDisplays] = useState<DisplayInfo[]>([]);
   const [displaysLoading, setDisplaysLoading] = useState(false);
+  const [previewHoverIdx, setPreviewHoverIdx] = useState<number | null>(null);
+  const [selectedDisplayName, setSelectedDisplayName] = useState<string | null>(null);
+  const [displayBusy, setDisplayBusy] = useState(false);
+  const [screenBrightness, setScreenBrightness] = useState<number | null>(null);
 
   const refreshDisplays = () => {
     setDisplaysLoading(true);
     void getDisplays()
       .then((list) => {
         setDisplays(list);
+        setSelectedDisplayName((prev) => {
+          if (prev && list.some((d) => d.name === prev)) return prev;
+          return list.find((d) => d.isPrimary)?.name ?? list[0]?.name ?? null;
+        });
       })
       .catch(() => {})
       .finally(() => {
@@ -83,9 +100,13 @@ export function SettingsWindow() {
     void getAutostart().then(setAutostartState);
     void getTaskbarHidden().then(setTaskbarHiddenState);
     refreshDisplays();
+    void getBrightness().then((b) => { if (typeof b === "number") setScreenBrightness(b); }).catch(() => {});
     setGenieEnabled(prefs.genieEnabled);
     setGenieDurationMs(prefs.genieDurationMs);
     setDockShowDelayMs(prefs.dockShowDelayMs);
+    setDockHideDelayMs(prefs.dockHideDelayMs);
+    setDockTriggerMode(prefs.dockTriggerMode);
+    setAnimationFps(prefs.animationFps);
     setDockFollowCursor(prefs.dockFollowCursor);
   }, []);
 
@@ -108,6 +129,11 @@ export function SettingsWindow() {
 
   const searchItems: Array<{ tab: TabId; tabLabel: string; label: string; desc: string; kw: string }> = [
     { tab: "general", tabLabel: t.tabGeneral, label: t.languageLabel, desc: t.languageDesc, kw: "language bahasa" },
+    { tab: "dock", tabLabel: t.tabDock, label: t.dockTriggerTitle, desc: t.dockSubtitle, kw: "dock trigger smart dodge hover always" },
+    { tab: "dock", tabLabel: t.tabDock, label: t.dockHideDelayLabel, desc: `${prefs.dockHideDelayMs} ms`, kw: "dock hide delay ms jeda" },
+    { tab: "dock", tabLabel: t.tabDock, label: t.dockIconSizingTitle, desc: `${prefs.dockIconPx}px`, kw: "dock icon size magnification zoom" },
+    { tab: "dock", tabLabel: t.tabDock, label: t.dockDefaultAppsTitle, desc: t.dockDefaultBrowser, kw: "dock default browser files terminal music editor" },
+    { tab: "display", tabLabel: t.tabDisplay, label: t.animationFpsLabel, desc: t.animationFpsDesc, kw: "fps refresh rate hz animation smooth" },
     { tab: "general", tabLabel: t.tabGeneral, label: t.autoHideDock, desc: t.autoHideDockDesc, kw: "dock autohide" },
     { tab: "general", tabLabel: t.tabGeneral, label: t.dockMagLabel, desc: t.dockMagDesc, kw: "dock magnification" },
     { tab: "general", tabLabel: t.tabGeneral, label: t.dockSizeLabel, desc: t.dockSizeDesc, kw: "dock size" },
@@ -187,6 +213,21 @@ export function SettingsWindow() {
     const d = DEFAULT_PAVILION_PREFS;
     if (tab === "general") {
       updatePrefs({ language: d.language, dockMagnification: d.dockMagnification, dockSize: d.dockSize, genieEnabled: d.genieEnabled });
+    } else if (tab === "dock") {
+      updatePrefs({
+        dockTriggerMode: d.dockTriggerMode,
+        dockHideDelayMs: d.dockHideDelayMs,
+        dockIconPx: d.dockIconPx,
+        dockMaxZoomPx: d.dockMaxZoomPx,
+        dockMagnification: d.dockMagnification,
+        defaultApps: d.defaultApps,
+      });
+      setDockHideDelayMs(d.dockHideDelayMs);
+      setDockTriggerMode(d.dockTriggerMode);
+    } else if (tab === "display") {
+      updatePrefs({ dockFollowCursor: d.dockFollowCursor, animationFps: d.animationFps });
+      setDockFollowCursor(d.dockFollowCursor);
+      setAnimationFps(d.animationFps);
     } else if (tab === "appearance") {
       updatePrefs({
         theme: d.theme, accent: d.accent, opacity: d.opacity, blurPx: d.blurPx, topbarScale: d.topbarScale,
@@ -205,6 +246,9 @@ export function SettingsWindow() {
       updatePrefs({ genieDurationMs: d.genieDurationMs, dockShowDelayMs: d.dockShowDelayMs, titlebarExcludedApps: d.titlebarExcludedApps, customTitlebarTuckEnabled: d.customTitlebarTuckEnabled, customTitlebarTuckApps: d.customTitlebarTuckApps, customTitlebarTuckHeight: d.customTitlebarTuckHeight });
       setGenieDurationMs(d.genieDurationMs);
       setDockShowDelayMs(d.dockShowDelayMs);
+    setDockHideDelayMs(d.dockHideDelayMs);
+    setDockTriggerMode(d.dockTriggerMode);
+    setAnimationFps(d.animationFps);
     setDockFollowCursor(d.dockFollowCursor);
       setDockFollowCursor(d.dockFollowCursor);
       setTitlebarExcludedApps(d.titlebarExcludedApps);
@@ -232,7 +276,9 @@ export function SettingsWindow() {
   const activeTabLabel =
     tab === "general"
       ? t.tabGeneral
-      : tab === "appearance"
+      : tab === "dock"
+        ? t.tabDock
+        : tab === "appearance"
         ? t.tabAppearance
         : tab === "display"
           ? t.tabDisplay
@@ -243,7 +289,9 @@ export function SettingsWindow() {
   const activeTabSubtitle =
     tab === "general"
       ? `${t.languageLabel}, ${t.dockSizeLabel.toLowerCase()}, & ${t.autostartLabel.toLowerCase()}`
-      : tab === "appearance"
+      : tab === "dock"
+        ? t.dockSubtitle
+        : tab === "appearance"
         ? `${t.themeLabel}, ${t.blurLabel.toLowerCase()}, ${t.accentLabel.toLowerCase()}, & widgets`
         : tab === "display"
           ? t.displaySubtitle
@@ -284,6 +332,14 @@ export function SettingsWindow() {
           >
             <Sliders size={17} />
             <span>{t.tabGeneral}</span>
+          </button>
+          <button
+            type="button"
+            className={`settings-app__nav-btn${tab === "dock" ? " is-active" : ""}`}
+            onClick={() => { setSearchQuery(""); setTab("dock"); }}
+          >
+            <PanelBottom size={17} />
+            <span>{t.tabDock}</span>
           </button>
           <button
             type="button"
@@ -491,6 +547,37 @@ export function SettingsWindow() {
               </div>
             </div>
 
+            <div className="topbar-settings__row topbar-settings__row--col">
+              <div className="topbar-settings__info">
+                <span className="topbar-settings__label">{t.animationFpsLabel}</span>
+                <span className="topbar-settings__desc">{t.animationFpsDesc}</span>
+              </div>
+              <div className="topbar-settings__seg">
+                {(
+                  [
+                    [0, t.animationFpsAuto],
+                    [60, "60"],
+                    [120, "120"],
+                    [144, "144"],
+                    [165, "165"],
+                    [240, "240"],
+                  ] as const
+                ).map(([fpsVal, label]) => (
+                  <button
+                    key={fpsVal}
+                    type="button"
+                    className={`topbar-settings__seg-btn${prefs.animationFps === fpsVal ? " is-active" : ""}`}
+                    onClick={() => {
+                      updatePrefs({ animationFps: fpsVal });
+                      setAnimationFps(fpsVal);
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <label className="topbar-settings__row">
               <div className="topbar-settings__info">
                 <span className="topbar-settings__label">{t.dockFollowCursor}</span>
@@ -561,6 +648,289 @@ export function SettingsWindow() {
             </label>
           </div>
         )}
+
+        {!q && tab === "dock" && (() => {
+          const triggerLabel =
+            prefs.dockTriggerMode === "dodge"
+              ? t.dockTriggerDodge
+              : prefs.dockTriggerMode === "always"
+                ? t.dockTriggerAlways
+                : t.dockTriggerHover;
+          const previewIcons = [
+            { id: "start", bg: "#2563eb", Icon: LayoutGrid },
+            { id: "browser", bg: "#0284c7", Icon: Globe },
+            { id: "files", bg: "#10b981", Icon: Folder },
+            { id: "terminal", bg: "#7c3aed", Icon: Terminal },
+            { id: "editor", bg: "#f59e0b", Icon: FileCode },
+            { id: "music", bg: "#e11d48", Icon: Music },
+          ];
+          const defaultAppRows: Array<{
+            key: keyof typeof prefs.defaultApps;
+            label: string;
+            desc: string;
+            bg: string;
+            Icon: typeof Globe;
+            options: Array<{ value: string; label: string }>;
+          }> = [
+            {
+              key: "browser",
+              label: t.dockDefaultBrowser,
+              desc: t.dockDefaultBrowserDesc,
+              bg: "#2563eb",
+              Icon: Globe,
+              options: [
+                { value: "", label: t.dockDefaultAuto },
+                { value: "chrome.exe", label: "Google Chrome" },
+                { value: "msedge.exe", label: "Microsoft Edge" },
+                { value: "firefox.exe", label: "Mozilla Firefox" },
+                { value: "brave.exe", label: "Brave Browser" },
+                { value: "zen.exe", label: "Zen Browser" },
+              ],
+            },
+            {
+              key: "files",
+              label: t.dockDefaultFiles,
+              desc: t.dockDefaultFilesDesc,
+              bg: "#d97706",
+              Icon: Folder,
+              options: [
+                { value: "", label: t.dockDefaultAuto },
+                { value: "explorer.exe", label: "File Explorer" },
+                { value: "files.exe", label: "Files App" },
+              ],
+            },
+            {
+              key: "terminal",
+              label: t.dockDefaultTerminal,
+              desc: t.dockDefaultTerminalDesc,
+              bg: "#059669",
+              Icon: Terminal,
+              options: [
+                { value: "", label: t.dockDefaultAuto },
+                { value: "wt.exe", label: "Windows Terminal" },
+                { value: "pwsh.exe", label: "PowerShell 7" },
+                { value: "powershell.exe", label: "Windows PowerShell" },
+                { value: "cmd.exe", label: "Command Prompt" },
+              ],
+            },
+            {
+              key: "music",
+              label: t.dockDefaultMusic,
+              desc: t.dockDefaultMusicDesc,
+              bg: "#be185d",
+              Icon: Music,
+              options: [
+                { value: "", label: t.dockDefaultManual },
+                { value: "Spotify.exe", label: "Spotify" },
+                { value: "ytm-rs.exe", label: "YouTube Music (ytm-rs)" },
+                { value: "AppleMusic.exe", label: "Apple Music" },
+              ],
+            },
+            {
+              key: "editor",
+              label: t.dockDefaultEditor,
+              desc: t.dockDefaultEditorDesc,
+              bg: "#0f766e",
+              Icon: FileCode,
+              options: [
+                { value: "", label: t.dockDefaultManual },
+                { value: "Code.exe", label: "Visual Studio Code" },
+                { value: "notepad.exe", label: "Notepad" },
+                { value: "Cursor.exe", label: "Cursor" },
+                { value: "Obsidian.exe", label: "Obsidian" },
+              ],
+            },
+          ];
+
+          return (
+            <div className="topbar-settings__list">
+              <div className="settings-dock-preview">
+                <div className="settings-dock-preview__head">
+                  <span className="settings-dock-preview__title">{t.dockLivePreviewTitle}</span>
+                  <span className="settings-dock-preview__pill">
+                    {triggerLabel} {"\u00b7"} {prefs.dockIconPx}px
+                    {prefs.dockMagnification ? ` \u2192 ${prefs.dockMaxZoomPx}px` : ""}
+                  </span>
+                </div>
+                <div className="settings-dock-preview__stage" onMouseLeave={() => setPreviewHoverIdx(null)}>
+                  <div className="settings-dock-preview__bar">
+                    {previewIcons.map((item, idx) => {
+                      const dist = previewHoverIdx === null ? 99 : Math.abs(previewHoverIdx - idx);
+                      const maxRatio = prefs.dockMagnification
+                        ? Math.max(1, prefs.dockMaxZoomPx / Math.max(28, prefs.dockIconPx))
+                        : 1;
+                      const scale =
+                        dist === 0 ? maxRatio : dist === 1 ? 1 + (maxRatio - 1) * 0.45 : 1;
+                      const basePx = Math.round(prefs.dockIconPx * 0.86);
+                      const IconCmp = item.Icon;
+                      return (
+                        <div
+                          key={item.id}
+                          className="settings-dock-preview__icon"
+                          onMouseEnter={() => setPreviewHoverIdx(idx)}
+                          style={{
+                            width: basePx,
+                            height: basePx,
+                            background: item.bg,
+                            transform: `translateY(${dist === 0 ? -6 : dist === 1 ? -2 : 0}px) scale(${scale.toFixed(2)})`,
+                          }}
+                        >
+                          <IconCmp size={Math.round(basePx * 0.52)} color="#ffffff" />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              <div className="settings-section-label">{t.dockTriggerTitle}</div>
+              <div className="settings-dock-cards">
+                {(
+                  [
+                    ["dodge", t.dockTriggerDodge, t.dockTriggerDodgeDesc],
+                    ["hover", t.dockTriggerHover, t.dockTriggerHoverDesc],
+                    ["always", t.dockTriggerAlways, t.dockTriggerAlwaysDesc],
+                  ] as Array<[DockTriggerMode, string, string]>
+                ).map(([mode, title, desc]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={`settings-dock-card${prefs.dockTriggerMode === mode ? " is-active" : ""}`}
+                    onClick={() => {
+                      updatePrefs({ dockTriggerMode: mode });
+                      setDockTriggerMode(mode);
+                    }}
+                  >
+                    <div className={`settings-dock-card__thumb is-${mode}`}>
+                      <span className="settings-dock-card__win" />
+                      <span className="settings-dock-card__bar" />
+                    </div>
+                    <span className="settings-dock-card__title">{title}</span>
+                    <span className="settings-dock-card__desc">{desc}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="topbar-settings__row topbar-settings__row--col">
+                <div className="topbar-settings__slider-head">
+                  <span className="topbar-settings__label" style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <Clock size={14} />
+                    {t.dockHideDelayLabel}
+                  </span>
+                  <span className="settings-dock-val">{prefs.dockHideDelayMs} ms</span>
+                </div>
+                <span className="topbar-settings__desc" style={{ marginBottom: 4 }}>{t.dockHideDelayDesc}</span>
+                <input
+                  type="range"
+                  min={150}
+                  max={1500}
+                  step={50}
+                  value={prefs.dockHideDelayMs}
+                  className="topbar-settings__range"
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    updatePrefs({ dockHideDelayMs: next });
+                    setDockHideDelayMs(next);
+                  }}
+                />
+              </div>
+
+              <div className="settings-section-label">{t.dockIconSizingTitle}</div>
+              <div className="topbar-settings__row topbar-settings__row--col">
+                <div className="topbar-settings__slider-head">
+                  <span className="topbar-settings__label" style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <Maximize2 size={14} />
+                    {t.dockIconPxLabel}
+                  </span>
+                  <span className="settings-dock-val">{prefs.dockIconPx} px</span>
+                </div>
+                <input
+                  type="range"
+                  min={28}
+                  max={56}
+                  step={2}
+                  value={prefs.dockIconPx}
+                  className="topbar-settings__range"
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    const nextMax = Math.max(prefs.dockMaxZoomPx, next + 8);
+                    updatePrefs({ dockIconPx: next, dockMaxZoomPx: nextMax });
+                  }}
+                />
+              </div>
+
+              <label className="topbar-settings__row">
+                <div className="topbar-settings__info">
+                  <span className="topbar-settings__label">{t.dockMagLabel}</span>
+                  <span className="topbar-settings__desc">{t.dockMagDesc}</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={prefs.dockMagnification}
+                  className={`topbar-settings__switch${prefs.dockMagnification ? " is-on" : ""}`}
+                  onClick={() => updatePrefs({ dockMagnification: !prefs.dockMagnification })}
+                >
+                  <span className="topbar-settings__thumb" />
+                </button>
+              </label>
+
+              <div className="topbar-settings__row topbar-settings__row--col">
+                <div className="topbar-settings__slider-head">
+                  <span className="topbar-settings__label">{t.dockMaxZoomPxLabel}</span>
+                  <span className="settings-dock-val">{prefs.dockMaxZoomPx} px</span>
+                </div>
+                <input
+                  type="range"
+                  min={Math.max(40, prefs.dockIconPx + 4)}
+                  max={76}
+                  step={2}
+                  value={Math.max(prefs.dockMaxZoomPx, prefs.dockIconPx + 4)}
+                  disabled={!prefs.dockMagnification}
+                  className="topbar-settings__range"
+                  onChange={(e) => updatePrefs({ dockMaxZoomPx: Number(e.target.value) })}
+                />
+              </div>
+
+              <div className="settings-section-label">{t.dockDefaultAppsTitle}</div>
+              {defaultAppRows.map((row) => {
+                const RowIcon = row.Icon;
+                const currentVal = prefs.defaultApps?.[row.key] ?? "";
+                return (
+                  <div key={row.key} className="topbar-settings__row">
+                    <div className="settings-dock-app-info">
+                      <span className="settings-dock-app-badge" style={{ background: row.bg }}>
+                        <RowIcon size={15} color="#ffffff" />
+                      </span>
+                      <div className="topbar-settings__info">
+                        <span className="topbar-settings__label">{row.label}</span>
+                        <span className="topbar-settings__desc">{row.desc}</span>
+                      </div>
+                    </div>
+                    <select
+                      className="settings-dock-select"
+                      value={currentVal}
+                      onChange={(e) =>
+                        updatePrefs({
+                          defaultApps: {
+                            ...prefs.defaultApps,
+                            [row.key]: e.target.value,
+                          },
+                        })
+                      }
+                    >
+                      {row.options.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
 
         {!q && tab === "appearance" && (
           <div className="topbar-settings__list">
@@ -933,110 +1303,258 @@ export function SettingsWindow() {
           </div>
         )}
 
-        {!q && tab === "display" && (
-          <div className="topbar-settings__list">
-            {displays.length > 0 && (() => {
-              const minX = Math.min(...displays.map((d) => d.x));
-              const minY = Math.min(...displays.map((d) => d.y));
-              const maxX = Math.max(...displays.map((d) => d.x + d.width));
-              const maxY = Math.max(...displays.map((d) => d.y + d.height));
-              const totalW = Math.max(1, maxX - minX);
-              const totalH = Math.max(1, maxY - minY);
-              return (
-                <div className="settings-displays-map" aria-label={t.tabDisplay}>
-                  {displays.map((d) => {
-                    const left = ((d.x - minX) / totalW) * 100;
-                    const top = ((d.y - minY) / totalH) * 100;
-                    const width = (d.width / totalW) * 100;
-                    const height = (d.height / totalH) * 100;
-                    return (
-                      <div
-                        key={`${d.id}-${d.x}-${d.y}`}
-                        className={`settings-display-box${d.isPrimary ? " is-primary" : ""}`}
-                        style={{
-                          left: `calc(${left}% + 4px)`,
-                          top: `calc(${top}% + 4px)`,
-                          width: `calc(${width}% - 8px)`,
-                          height: `calc(${height}% - 8px)`,
-                        }}
-                      >
-                        <span className="settings-display-box__id">{d.id}</span>
-                        <span className="settings-display-box__res">{d.width}{"×"}{d.height}</span>
-                      </div>
-                    );
-                  })}
-                </div>
-              );
-            })()}
-
-            <div className="topbar-settings__row">
-              <div className="topbar-settings__info">
-                <span className="topbar-settings__label">{t.tabDisplay} ({displays.length})</span>
-                <span className="topbar-settings__desc">{t.displaySubtitle}</span>
-              </div>
-              <div style={{ display: "flex", gap: 8 }}>
-                <button type="button" className="topbar-settings__btn" onClick={refreshDisplays} disabled={displaysLoading}>
-                  <RefreshCw size={13} style={{ marginRight: 6, verticalAlign: "-2px" }} />
-                  {t.displayRefreshBtn}
-                </button>
-                <button type="button" className="topbar-settings__btn" onClick={() => openExternalUrl("ms-settings:display")}>
-                  {t.displayOpenWinSettings}
-                </button>
-              </div>
-            </div>
-
-            {displays.length === 0 ? (
-              <div className="topbar-settings__row">
-                <span className="topbar-settings__desc">{t.displayNoneFound}</span>
-              </div>
-            ) : (
-              displays.map((d) => {
-                const logW = Math.round(d.width / (d.scaleFactor || 1));
-                const logH = Math.round(d.height / (d.scaleFactor || 1));
-                const pct = Math.round((d.scaleFactor || 1) * 100);
+        {!q && tab === "display" && (() => {
+          const selected =
+            displays.find((d) => d.name === selectedDisplayName) ??
+            displays.find((d) => d.isPrimary) ??
+            displays[0] ??
+            null;
+          return (
+            <div className="topbar-settings__list">
+              {displays.length > 0 && (() => {
+                const minX = Math.min(...displays.map((d) => d.x));
+                const minY = Math.min(...displays.map((d) => d.y));
+                const maxX = Math.max(...displays.map((d) => d.x + d.width));
+                const maxY = Math.max(...displays.map((d) => d.y + d.height));
+                const totalW = Math.max(1, maxX - minX);
+                const totalH = Math.max(1, maxY - minY);
                 return (
-                  <div key={`card-${d.id}-${d.x}-${d.y}`} className="settings-display-card">
+                  <div className="settings-displays-stage">
+                    <div className="settings-displays-map" aria-label={t.tabDisplay}>
+                      {displays.map((d) => {
+                        const left = ((d.x - minX) / totalW) * 100;
+                        const top = ((d.y - minY) / totalH) * 100;
+                        const width = (d.width / totalW) * 100;
+                        const height = (d.height / totalH) * 100;
+                        const isSelected = selected?.name === d.name;
+                        return (
+                          <button
+                            key={`${d.id}-${d.x}-${d.y}`}
+                            type="button"
+                            onClick={() => setSelectedDisplayName(d.name)}
+                            className={`settings-display-box${d.isPrimary ? " is-primary" : ""}${isSelected ? " is-selected" : ""}`}
+                            style={{
+                              left: `calc(${left}% + 5px)`,
+                              top: `calc(${top}% + 5px)`,
+                              width: `calc(${width}% - 10px)`,
+                              height: `calc(${height}% - 10px)`,
+                            }}
+                          >
+                            <span className="settings-display-box__bar" />
+                            <span className="settings-display-box__id">{d.id}</span>
+                            <span className="settings-display-box__res">{d.width}{"\u00d7"}{d.height}</span>
+                            <span className="settings-display-box__hz">{d.refreshHz ?? 60} Hz</span>
+                            <span className="settings-display-box__dock" />
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="settings-displays-hint">{t.displayClickHint}</div>
+                  </div>
+                );
+              })()}
+
+              <div className="topbar-settings__row">
+                <div className="topbar-settings__info">
+                  <span className="topbar-settings__label">{t.tabDisplay} ({displays.length})</span>
+                  <span className="topbar-settings__desc">{t.displaySubtitle}</span>
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button type="button" className="topbar-settings__btn" onClick={() => void identifyDisplays()}>
+                    {t.displayIdentifyBtn}
+                  </button>
+                  <button type="button" className="topbar-settings__btn" onClick={refreshDisplays} disabled={displaysLoading}>
+                    <RefreshCw size={13} style={{ marginRight: 6, verticalAlign: "-2px" }} />
+                    {t.displayRefreshBtn}
+                  </button>
+                  <button type="button" className="topbar-settings__btn" onClick={() => openExternalUrl("ms-settings:display")}>
+                    {t.displayOpenWinSettings}
+                  </button>
+                </div>
+              </div>
+
+              {!selected ? (
+                <div className="topbar-settings__row">
+                  <span className="topbar-settings__desc">{t.displayNoneFound}</span>
+                </div>
+              ) : (() => {
+                const logW = Math.round(selected.width / (selected.scaleFactor || 1));
+                const logH = Math.round(selected.height / (selected.scaleFactor || 1));
+                const pct = Math.round((selected.scaleFactor || 1) * 100);
+                const hzOptions =
+                  selected.availableHz && selected.availableHz.length > 0
+                    ? selected.availableHz
+                    : [selected.refreshHz ?? 60];
+                const curOrient = selected.orientation ?? 0;
+                return (
+                  <div className="settings-display-card is-focused">
                     <div className="settings-display-card__head">
                       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                         <Monitor size={16} />
-                        <span className="settings-display-card__name">{d.name}</span>
+                        <span className="settings-display-card__name">
+                          Display {selected.id} {"\u00b7"} {selected.name}
+                        </span>
                       </div>
-                      <span className={`settings-display-badge${d.isPrimary ? " is-primary" : ""}`}>
-                        {d.isPrimary ? t.displayPrimaryBadge : t.displaySecondaryBadge}
+                      <span className={`settings-display-badge${selected.isPrimary ? " is-primary" : ""}`}>
+                        {selected.isPrimary ? t.displayPrimaryBadge : t.displaySecondaryBadge}
                       </span>
                     </div>
-                    <div className="settings-display-card__grid">
-                      <div><span>{t.displayResolutionLabel}</span><strong>{d.width} {"×"} {d.height}</strong></div>
-                      <div><span>{t.displayLogicalLabel}</span><strong>{logW} {"×"} {logH}</strong></div>
+
+                    <div className="settings-display-card__grid settings-display-card__grid--5">
+                      <div><span>{t.displayResolutionLabel}</span><strong>{selected.width} {"\u00d7"} {selected.height}</strong></div>
+                      <div><span>{t.displayLogicalLabel}</span><strong>{logW} {"\u00d7"} {logH}</strong></div>
                       <div><span>{t.displayScaleLabel}</span><strong>{pct}%</strong></div>
-                      <div><span>{t.displayPositionLabel}</span><strong>{d.x}, {d.y}</strong></div>
+                      <div><span>{t.displayRefreshLabel}</span><strong>{selected.refreshHz ?? 60} Hz</strong></div>
+                      <div><span>{t.displayPositionLabel}</span><strong>{selected.x}, {selected.y}</strong></div>
+                    </div>
+
+                    <div className="settings-display-controls">
+                      <div className="settings-display-ctrl-row">
+                        <span className="settings-display-ctrl-lbl">{t.displayRefreshLabel}</span>
+                        <div className="topbar-settings__seg">
+                          {hzOptions.slice(0, 6).map((hz) => (
+                            <button
+                              key={hz}
+                              type="button"
+                              disabled={displayBusy}
+                              className={`topbar-settings__seg-btn${(selected.refreshHz ?? 60) === hz ? " is-active" : ""}`}
+                              onClick={async () => {
+                                if (displayBusy || (selected.refreshHz ?? 60) === hz) return;
+                                setDisplayBusy(true);
+                                const ok = await setDisplayRefreshRate(selected.name, hz);
+                                setDisplayBusy(false);
+                                if (ok) refreshDisplays();
+                              }}
+                            >
+                              {hz} Hz
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="settings-display-ctrl-row">
+                        <span className="settings-display-ctrl-lbl">{t.displayOrientationLabel}</span>
+                        <div className="topbar-settings__seg">
+                          {(
+                            [
+                              [0, t.displayOrientLandscape],
+                              [1, t.displayOrientPortrait],
+                              [2, t.displayOrientLandscapeFlip],
+                              [3, t.displayOrientPortraitFlip],
+                            ] as const
+                          ).map(([ori, label]) => (
+                            <button
+                              key={ori}
+                              type="button"
+                              disabled={displayBusy}
+                              className={`topbar-settings__seg-btn${curOrient === ori ? " is-active" : ""}`}
+                              onClick={async () => {
+                                if (displayBusy || curOrient === ori) return;
+                                setDisplayBusy(true);
+                                const ok = await setDisplayOrientation(selected.name, ori);
+                                setDisplayBusy(false);
+                                if (ok) refreshDisplays();
+                              }}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                     </div>
                   </div>
                 );
-              })
-            )}
+              })()}
 
-            <label className="topbar-settings__row">
-              <div className="topbar-settings__info">
-                <span className="topbar-settings__label">{t.dockFollowCursor}</span>
-                <span className="topbar-settings__desc">{t.dockFollowCursorDesc}</span>
+              {screenBrightness !== null && (
+                <div className="topbar-settings__row topbar-settings__row--col">
+                  <div className="topbar-settings__slider-head">
+                    <span className="topbar-settings__label">{t.displayBrightnessLabel}</span>
+                    <span className="settings-dock-val">{screenBrightness}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={5}
+                    max={100}
+                    value={screenBrightness}
+                    className="topbar-settings__range"
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setScreenBrightness(val);
+                      setBrightness(val);
+                    }}
+                  />
+                </div>
+              )}
+
+              <div className="topbar-settings__row topbar-settings__row--col">
+                <div className="topbar-settings__info">
+                  <span className="topbar-settings__label">{t.animationFpsLabel}</span>
+                  <span className="topbar-settings__desc">{t.animationFpsDesc}</span>
+                </div>
+                <div className="topbar-settings__seg">
+                  {(
+                    [
+                      [0, t.animationFpsAuto],
+                      [60, "60"],
+                      [120, "120"],
+                      [144, "144"],
+                      [165, "165"],
+                      [240, "240"],
+                    ] as const
+                  ).map(([fpsVal, label]) => (
+                    <button
+                      key={fpsVal}
+                      type="button"
+                      className={`topbar-settings__seg-btn${prefs.animationFps === fpsVal ? " is-active" : ""}`}
+                      onClick={() => {
+                        updatePrefs({ animationFps: fpsVal });
+                        setAnimationFps(fpsVal);
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={prefs.dockFollowCursor}
-                className={`topbar-settings__switch${prefs.dockFollowCursor ? " is-on" : ""}`}
-                onClick={() => {
-                  const next = !prefs.dockFollowCursor;
-                  updatePrefs({ dockFollowCursor: next });
-                  setDockFollowCursor(next);
-                }}
-              >
-                <span className="topbar-settings__thumb" />
-              </button>
-            </label>
-          </div>
-        )}
+
+              <label className="topbar-settings__row">
+                <div className="topbar-settings__info">
+                  <span className="topbar-settings__label">{t.dockFollowCursor}</span>
+                  <span className="topbar-settings__desc">{t.dockFollowCursorDesc}</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={prefs.dockFollowCursor}
+                  className={`topbar-settings__switch${prefs.dockFollowCursor ? " is-on" : ""}`}
+                  onClick={() => {
+                    const next = !prefs.dockFollowCursor;
+                    updatePrefs({ dockFollowCursor: next });
+                    setDockFollowCursor(next);
+                  }}
+                >
+                  <span className="topbar-settings__thumb" />
+                </button>
+              </label>
+
+              <div className="topbar-settings__row">
+                <div className="topbar-settings__info">
+                  <span className="topbar-settings__label">Windows Quick Display</span>
+                  <span className="topbar-settings__desc">Night Light, HDR & color profiles</span>
+                </div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button type="button" className="topbar-settings__btn" onClick={() => openExternalUrl("ms-settings:nightlight")}>
+                    {t.displayNightLightBtn}
+                  </button>
+                  <button type="button" className="topbar-settings__btn" onClick={() => openExternalUrl("ms-settings:display-advancedgraphics")}>
+                    {t.displayHdrBtn}
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
         {!q && tab === "system" && (
           <div className="topbar-settings__list">
