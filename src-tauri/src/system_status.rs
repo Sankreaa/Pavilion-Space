@@ -3,8 +3,6 @@ use std::collections::HashMap;
 use std::ffi::{c_void, OsStr};
 use std::mem::zeroed;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::process::CommandExt;
-use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
@@ -21,7 +19,7 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::System::Com::{CoTaskMemFree, STGM_READ};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -30,7 +28,9 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
-use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, CREATE_NO_WINDOW, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, POINT};
+use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
 
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE_NAME: &str = "PavilionSpace";
@@ -352,36 +352,226 @@ pub fn toggle_mic_mute() -> Result<SystemStatus, String> {
     Ok(read_system_status())
 }
 
-/// Reads laptop display brightness (0..=100) via WMI; returns None on desktop monitors without WMI backlight.
-pub fn get_brightness() -> Option<u8> {
-    let output = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentBrightness",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    text.parse::<u8>().ok().map(|v| v.min(100))
+#[repr(C)]
+struct DisplayBrightness {
+    uc_display_policy: u8,
+    uc_ac_brightness: u8,
+    uc_dc_brightness: u8,
 }
 
-/// Sets laptop display brightness (0..=100) via WMI off-thread.
+#[repr(C)]
+struct PhysicalMonitor {
+    h_physical_monitor: HANDLE,
+    sz_physical_monitor_description: [u16; 128],
+}
+
+const GENERIC_READ_WRITE: u32 = 0x8000_0000 | 0x4000_0000;
+const FILE_SHARE_RW: u32 = 0x0000_0001 | 0x0000_0002;
+const OPEN_EXISTING_DISP: u32 = 3;
+const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
+const IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS: u32 = 0x0023_049C;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateFileW(
+        lp_file_name: *const u16,
+        dw_desired_access: u32,
+        dw_share_mode: u32,
+        lp_security_attributes: *const c_void,
+        dw_creation_disposition: u32,
+        dw_flags_and_attributes: u32,
+        h_template_file: HANDLE,
+    ) -> HANDLE;
+    fn DeviceIoControl(
+        h_device: HANDLE,
+        dw_io_control_code: u32,
+        lp_in_buffer: *const c_void,
+        n_in_buffer_size: u32,
+        lp_out_buffer: *mut c_void,
+        n_out_buffer_size: u32,
+        lp_bytes_returned: *mut u32,
+        lp_overlapped: *mut c_void,
+    ) -> i32;
+}
+
+fn open_lcd_device() -> Option<HANDLE> {
+    let path: Vec<u16> = OsStr::new("\\\\.\\LCD").encode_wide().chain(Some(0)).collect();
+    let h = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            GENERIC_READ_WRITE,
+            FILE_SHARE_RW,
+            std::ptr::null(),
+            OPEN_EXISTING_DISP,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
+        None
+    } else {
+        Some(h)
+    }
+}
+
+fn get_brightness_dxva2() -> Option<u8> {
+    type GetCountFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+    type GetMonsFn = unsafe extern "system" fn(*mut c_void, u32, *mut PhysicalMonitor) -> i32;
+    type GetBrightFn = unsafe extern "system" fn(HANDLE, *mut u32, *mut u32, *mut u32) -> i32;
+    type DestroyMonsFn = unsafe extern "system" fn(u32, *mut PhysicalMonitor) -> i32;
+
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if hmon.is_null() {
+            return None;
+        }
+        let dll_name: Vec<u16> = OsStr::new("dxva2.dll").encode_wide().chain(Some(0)).collect();
+        let hmod = LoadLibraryW(dll_name.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let p_count = GetProcAddress(hmod, b"GetNumberOfPhysicalMonitorsFromHMONITOR\0".as_ptr())?;
+        let p_mons = GetProcAddress(hmod, b"GetPhysicalMonitorsFromHMONITOR\0".as_ptr())?;
+        let p_get = GetProcAddress(hmod, b"GetMonitorBrightness\0".as_ptr())?;
+        let p_destroy = GetProcAddress(hmod, b"DestroyPhysicalMonitors\0".as_ptr())?;
+
+        let get_count: GetCountFn = std::mem::transmute(p_count);
+        let get_mons: GetMonsFn = std::mem::transmute(p_mons);
+        let get_bright: GetBrightFn = std::mem::transmute(p_get);
+        let destroy_mons: DestroyMonsFn = std::mem::transmute(p_destroy);
+
+        let mut count: u32 = 0;
+        if get_count(hmon as *mut c_void, &mut count) == 0 || count == 0 {
+            return None;
+        }
+        let mut mons: Vec<PhysicalMonitor> = (0..count).map(|_| zeroed()).collect();
+        if get_mons(hmon as *mut c_void, count, mons.as_mut_ptr()) == 0 {
+            return None;
+        }
+        let mut min_b = 0u32;
+        let mut cur_b = 0u32;
+        let mut max_b = 0u32;
+        let ok = get_bright(mons[0].h_physical_monitor, &mut min_b, &mut cur_b, &mut max_b) != 0;
+        destroy_mons(count, mons.as_mut_ptr());
+        if ok && max_b > min_b {
+            let pct = ((cur_b.saturating_sub(min_b) as f64) * 100.0 / ((max_b - min_b) as f64)).round() as u8;
+            Some(pct.min(100))
+        } else {
+            None
+        }
+    }
+}
+
+fn set_brightness_dxva2(percent: u8) {
+    type GetCountFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+    type GetMonsFn = unsafe extern "system" fn(*mut c_void, u32, *mut PhysicalMonitor) -> i32;
+    type GetBrightFn = unsafe extern "system" fn(HANDLE, *mut u32, *mut u32, *mut u32) -> i32;
+    type SetBrightFn = unsafe extern "system" fn(HANDLE, u32) -> i32;
+    type DestroyMonsFn = unsafe extern "system" fn(u32, *mut PhysicalMonitor) -> i32;
+
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if hmon.is_null() {
+            return;
+        }
+        let dll_name: Vec<u16> = OsStr::new("dxva2.dll").encode_wide().chain(Some(0)).collect();
+        let hmod = LoadLibraryW(dll_name.as_ptr());
+        if hmod.is_null() {
+            return;
+        }
+        let Some(p_count) = GetProcAddress(hmod, b"GetNumberOfPhysicalMonitorsFromHMONITOR\0".as_ptr()) else { return; };
+        let Some(p_mons) = GetProcAddress(hmod, b"GetPhysicalMonitorsFromHMONITOR\0".as_ptr()) else { return; };
+        let Some(p_get) = GetProcAddress(hmod, b"GetMonitorBrightness\0".as_ptr()) else { return; };
+        let Some(p_set) = GetProcAddress(hmod, b"SetMonitorBrightness\0".as_ptr()) else { return; };
+        let Some(p_destroy) = GetProcAddress(hmod, b"DestroyPhysicalMonitors\0".as_ptr()) else { return; };
+
+        let get_count: GetCountFn = std::mem::transmute(p_count);
+        let get_mons: GetMonsFn = std::mem::transmute(p_mons);
+        let get_bright: GetBrightFn = std::mem::transmute(p_get);
+        let set_bright: SetBrightFn = std::mem::transmute(p_set);
+        let destroy_mons: DestroyMonsFn = std::mem::transmute(p_destroy);
+
+        let mut count: u32 = 0;
+        if get_count(hmon as *mut c_void, &mut count) == 0 || count == 0 {
+            return;
+        }
+        let mut mons: Vec<PhysicalMonitor> = (0..count).map(|_| zeroed()).collect();
+        if get_mons(hmon as *mut c_void, count, mons.as_mut_ptr()) == 0 {
+            return;
+        }
+        let mut min_b = 0u32;
+        let mut cur_b = 0u32;
+        let mut max_b = 100u32;
+        if get_bright(mons[0].h_physical_monitor, &mut min_b, &mut cur_b, &mut max_b) != 0 && max_b >= min_b {
+            let target = min_b + (((max_b - min_b) as f64) * (percent.min(100) as f64) / 100.0).round() as u32;
+            set_bright(mons[0].h_physical_monitor, target.min(max_b));
+        }
+        destroy_mons(count, mons.as_mut_ptr());
+    }
+}
+
+/// Reads display brightness (0..=100) via native Win32 (\\.\LCD kernel IOCTL, fallback DDC/CI dxva2.dll).
+pub fn get_brightness() -> Option<u8> {
+    if let Some(h) = open_lcd_device() {
+        let mut db = DisplayBrightness {
+            uc_display_policy: 0,
+            uc_ac_brightness: 0,
+            uc_dc_brightness: 0,
+        };
+        let mut returned = 0u32;
+        let ok = unsafe {
+            let r = DeviceIoControl(
+                h,
+                IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
+                std::ptr::null(),
+                0,
+                &mut db as *mut DisplayBrightness as *mut c_void,
+                std::mem::size_of::<DisplayBrightness>() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            );
+            CloseHandle(h);
+            r != 0
+        };
+        if ok {
+            let (_, on_ac) = read_battery();
+            let val = if on_ac { db.uc_ac_brightness } else { db.uc_dc_brightness };
+            return Some(val.min(100));
+        }
+    }
+    get_brightness_dxva2()
+}
+
+/// Sets display brightness (0..=100) via native Win32 (\\.\LCD kernel IOCTL, fallback DDC/CI dxva2.dll).
 pub fn set_brightness(percent: u8) {
     let clamped = percent.min(100);
     std::thread::spawn(move || {
-        let cmd = format!(
-            "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue | Select-Object -First 1) | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=1;Brightness={clamped}}} | Out-Null"
-        );
-        let _ = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        if let Some(h) = open_lcd_device() {
+            let db = DisplayBrightness {
+                uc_display_policy: 3, // DISPLAYPOLICY_BOTH (AC & DC)
+                uc_ac_brightness: clamped,
+                uc_dc_brightness: clamped,
+            };
+            let mut returned = 0u32;
+            let ok = unsafe {
+                let r = DeviceIoControl(
+                    h,
+                    IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
+                    &db as *const DisplayBrightness as *const c_void,
+                    std::mem::size_of::<DisplayBrightness>() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                );
+                CloseHandle(h);
+                r != 0
+            };
+            if ok {
+                return;
+            }
+        }
+        set_brightness_dxva2(clamped);
     });
 }
 
@@ -705,10 +895,27 @@ const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af
 const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
 
 /// Lists active Windows audio playback (render) devices on-demand.
+
+struct ComGuard(bool);
+impl ComGuard {
+    fn enter() -> Self {
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() })
+    }
+}
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 pub fn list_audio_outputs() -> Vec<AudioOutputDevice> {
     let mut devices = Vec::new();
+    let _com = ComGuard::enter();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let Ok(enumerator) =
             CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
         else {
@@ -766,8 +973,8 @@ pub fn set_default_audio_output(device_id: &str) -> Result<(), String> {
         return Err("Empty device id".to_string());
     }
     let wide_id = wide(device_id);
+    let _com = ComGuard::enter();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let unk: IUnknown =
             CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
                 .map_err(|e| format!("PolicyConfig init failed: {e}"))?;
@@ -978,4 +1185,163 @@ pub fn toggle_app_audio_mute(target_pid: u32) -> Result<bool, String> {
         }
     }
     Ok(next_muted.unwrap_or(false))
+}
+
+#[derive(Serialize, Clone)]
+pub struct RamCleanResult {
+    pub before_used_bytes: u64,
+    pub after_used_bytes: u64,
+    pub freed_bytes: u64,
+    pub processes_trimmed: u32,
+}
+
+#[repr(C)]
+struct MemoryStatusEx {
+    dw_length: u32,
+    dw_memory_load: u32,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_extended_virtual: u64,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    fn K32EnumProcesses(lpid_process: *mut u32, cb: u32, lpcb_needed: *mut u32) -> i32;
+    fn K32EmptyWorkingSet(h_process: HANDLE) -> i32;
+    fn GetCurrentProcess() -> HANDLE;
+}
+
+fn read_used_phys_bytes() -> u64 {
+    unsafe {
+        let mut st: MemoryStatusEx = zeroed();
+        st.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+        if GlobalMemoryStatusEx(&mut st) != 0 {
+            st.ull_total_phys.saturating_sub(st.ull_avail_phys)
+        } else {
+            0
+        }
+    }
+}
+
+/// Pure Rust Win32 1-click system RAM cleaner:
+/// Trims working sets across all accessible user-mode processes and attempts a standby-list purge when elevated.
+pub fn clean_system_ram() -> RamCleanResult {
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+    let before_used_bytes = read_used_phys_bytes();
+    drop_idle_system_monitor();
+
+    let mut processes_trimmed: u32 = 0;
+    let mut pids = vec![0u32; 2048];
+    let mut bytes_returned: u32 = 0;
+
+    unsafe {
+        // Trim our own process first
+        if K32EmptyWorkingSet(GetCurrentProcess()) != 0 {
+            processes_trimmed += 1;
+        }
+
+        if K32EnumProcesses(
+            pids.as_mut_ptr(),
+            (pids.len() * std::mem::size_of::<u32>()) as u32,
+            &mut bytes_returned,
+        ) != 0
+        {
+            let count = (bytes_returned as usize) / std::mem::size_of::<u32>();
+            let my_pid = std::process::id();
+            for &pid in &pids[..count.min(pids.len())] {
+                if pid <= 4 || pid == my_pid {
+                    continue;
+                }
+                let h = OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
+                    0,
+                    pid,
+                );
+                if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                    if K32EmptyWorkingSet(h) != 0 {
+                        processes_trimmed += 1;
+                    }
+                    CloseHandle(h);
+                }
+            }
+        }
+
+        // Optional standby list purge (succeeds silently if elevated, harmless no-op otherwise)
+        let ntdll: Vec<u16> = OsStr::new("ntdll.dll").encode_wide().chain(Some(0)).collect();
+        let hmod = LoadLibraryW(ntdll.as_ptr());
+        if !hmod.is_null() {
+            if let Some(p_fn) = GetProcAddress(hmod, b"NtSetSystemInformation\0".as_ptr()) {
+                type NtSetSysInfoFn = unsafe extern "system" fn(i32, *const c_void, u32) -> i32;
+                let nt_set: NtSetSysInfoFn = std::mem::transmute(p_fn);
+                let cmd: i32 = 4; // MemoryPurgeStandbyList
+                let _ = nt_set(80, &cmd as *const i32 as *const c_void, 4);
+            }
+        }
+    }
+
+    std::thread::sleep(std::time::Duration::from_millis(45));
+    let after_used_bytes = read_used_phys_bytes();
+    let freed_bytes = before_used_bytes.saturating_sub(after_used_bytes);
+
+    RamCleanResult {
+        before_used_bytes,
+        after_used_bytes,
+        freed_bytes,
+        processes_trimmed,
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Keep Awake / Caffeine Mode (Pure Win32 SetThreadExecutionState)            */
+/* -------------------------------------------------------------------------- */
+
+static KEEP_AWAKE_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetThreadExecutionState(es_flags: u32) -> u32;
+}
+
+pub fn get_keep_awake() -> bool {
+    KEEP_AWAKE_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_keep_awake(enabled: bool) -> bool {
+    KEEP_AWAKE_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    enabled
+}
+
+/// Applies or clears execution state on a persistent background thread so Windows tracks it reliably.
+pub fn sync_keep_awake_on_thread(applied: &mut bool) {
+    let want = KEEP_AWAKE_ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+    if want != *applied {
+        unsafe {
+            if want {
+                SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+            } else {
+                SetThreadExecutionState(ES_CONTINUOUS);
+            }
+        }
+        *applied = want;
+    }
+}
+
+pub fn clear_keep_awake_on_thread(applied: &mut bool) {
+    KEEP_AWAKE_ENABLED.store(false, std::sync::atomic::Ordering::Relaxed);
+    if *applied {
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+        *applied = false;
+    }
 }

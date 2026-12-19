@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetDeviceCaps,
     ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -19,7 +19,8 @@ use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowLongW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+    GetMessageW, GetTopWindow, GetWindow, GetWindowLongW, GW_HWNDNEXT, GW_OWNER,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
     IsWindowVisible, PeekMessageW, RegisterClassW, ShowWindow, SystemParametersInfoW,
     TranslateMessage, UpdateLayeredWindow, ANIMATIONINFO, EVENT_SYSTEM_FOREGROUND,
@@ -30,10 +31,73 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 const _DEFAULT_GENIE_DURATION_MS: f64 = 410.0;
+static ANIMATION_FPS: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_animation_fps(fps: u32) -> u32 {
+    let val = if fps == 0 { 0 } else { fps.clamp(30, 240) };
+    ANIMATION_FPS.store(val, Ordering::Relaxed);
+    val
+}
+
+pub fn get_animation_fps() -> u32 {
+    ANIMATION_FPS.load(Ordering::Relaxed)
+}
 #[link(name = "winmm")]
 extern "system" {
     fn timeBeginPeriod(u_period: u32) -> u32;
     fn timeEndPeriod(u_period: u32) -> u32;
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmFlush() -> i32;
+    fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        dw_attribute: u32,
+        pv_attribute: *const std::ffi::c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+
+/// Per-window DWM transition suppression (instant 0ms effect on Windows 11, no global SPI lag).
+pub struct DwmTransitionSuppressGuard {
+    hwnd: HWND,
+}
+
+impl DwmTransitionSuppressGuard {
+    pub fn acquire(raw_hwnd: isize) -> Self {
+        let hwnd = raw_hwnd as HWND;
+        unsafe {
+            if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+                let val: i32 = 1;
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_TRANSITIONS_FORCEDISABLED,
+                    (&val as *const i32).cast(),
+                    size_of::<i32>() as u32,
+                );
+            }
+        }
+        Self { hwnd }
+    }
+}
+
+impl Drop for DwmTransitionSuppressGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 {
+                let val: i32 = 0;
+                DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_TRANSITIONS_FORCEDISABLED,
+                    (&val as *const i32).cast(),
+                    size_of::<i32>() as u32,
+                );
+            }
+        }
+    }
 }
 
 struct HighResTimerGuard;
@@ -55,9 +119,24 @@ impl Drop for HighResTimerGuard {
     }
 }
 
+/// Temporarily mutes Windows native minimize/restore animation ONLY while a Genie animation
+/// is actively playing, eliminating double-animation flicker while keeping native '-' smooth.
+struct NativeAnimSuppressGuard;
+impl NativeAnimSuppressGuard {
+    fn acquire() -> Self {
+        sync_native_min_animation(true);
+        Self
+    }
+}
+impl Drop for NativeAnimSuppressGuard {
+    fn drop(&mut self) {
+        sync_native_min_animation(false);
+    }
+}
+
 static SAVED_NATIVE_ANIM: AtomicI32 = AtomicI32::new(-1);
 const DOCK_SLOT_HALF_W: f64 = 20.0; // 40px wide, matches Dock icon size
-const MAX_SNAPSHOT_WIDTH: i32 = 960;
+const MAX_SNAPSHOT_WIDTH: i32 = 640;
 const MAX_CACHED_SNAPSHOTS: usize = 6;
 
 #[derive(Clone)]
@@ -70,10 +149,10 @@ pub struct WindowSnapshot {
 }
 
 static SNAPSHOT_CACHE: OnceLock<Mutex<HashMap<isize, WindowSnapshot>>> = OnceLock::new();
-static CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
+static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
 static GENIE_ENABLED: AtomicBool = AtomicBool::new(true);
-static GENIE_DURATION_MS_CFG: AtomicU32 = AtomicU32::new(410);
+static GENIE_DURATION_MS_CFG: AtomicU32 = AtomicU32::new(300);
 static LAST_ACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
 
 pub fn last_active_hwnd() -> isize {
@@ -141,7 +220,6 @@ pub fn sync_native_min_animation(suppress: bool) {
 
 pub fn set_genie_enabled(enabled: bool) {
     GENIE_ENABLED.store(enabled, Ordering::Relaxed);
-    sync_native_min_animation(enabled);
 }
 
 pub fn shutdown() {
@@ -214,7 +292,7 @@ pub fn capture_window(raw_hwnd: isize) -> Option<WindowSnapshot> {
         }
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
-        if width < 40 || height < 40 || width > 4096 || height > 4096 {
+        if rect.left <= -10000 || rect.top <= -10000 || width < 40 || height < 40 || width > 4096 || height > 4096 {
             return None;
         }
 
@@ -248,7 +326,6 @@ pub fn capture_window(raw_hwnd: isize) -> Option<WindowSnapshot> {
         }
 
         let old_obj = SelectObject(mem_dc, hbm);
-        let mut ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
         let pixel_count = (width as usize) * (height as usize);
         let stride = (pixel_count / 256).max(1);
 
@@ -264,26 +341,24 @@ pub fn capture_window(raw_hwnd: isize) -> Option<WindowSnapshot> {
             n
         };
 
+        // Fast path: live screen BitBlt (<1ms, avoids blocking cross-process PrintWindow on Electron/GPU apps)
+        let mut ok = BitBlt(
+            mem_dc,
+            0,
+            0,
+            width,
+            height,
+            screen_dc,
+            rect.left,
+            rect.top,
+            SRCCOPY,
+        );
         let src = std::slice::from_raw_parts(bits as *const u32, pixel_count);
         let mut non_zero_samples = if ok != 0 { count_non_zero(src) } else { 0 };
 
-        // Fallback to live screen BitBlt for GPU-composited/Electron/UWP windows where PrintWindow returns black
         if non_zero_samples < 4 {
-            let blt_ok = BitBlt(
-                mem_dc,
-                0,
-                0,
-                width,
-                height,
-                screen_dc,
-                rect.left,
-                rect.top,
-                SRCCOPY,
-            );
-            if blt_ok != 0 {
-                ok = 1;
-                non_zero_samples = count_non_zero(src);
-            }
+            ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
+            non_zero_samples = if ok != 0 { count_non_zero(src) } else { 0 };
         }
 
         let result = if ok != 0 {
@@ -342,7 +417,10 @@ unsafe extern "system" fn genie_wnd_proc(
 }
 
 fn ensure_overlay_class() -> bool {
-    *CLASS_REGISTERED.get_or_init(|| unsafe {
+    if CLASS_REGISTERED.load(Ordering::Acquire) {
+        return true;
+    }
+    unsafe {
         let class_name = wide("PavilionGenieOverlayClass");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(genie_wnd_proc),
@@ -350,8 +428,13 @@ fn ensure_overlay_class() -> bool {
             lpszClassName: class_name.as_ptr(),
             ..zeroed()
         };
-        RegisterClassW(&wc) != 0
-    })
+        if RegisterClassW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS {
+            CLASS_REGISTERED.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 struct OverlayGuard(HWND);
@@ -397,6 +480,9 @@ where
     let win_top = snap.rect.top;
     let win_right = snap.rect.right;
     let win_bottom = snap.rect.bottom;
+    if win_left <= -10000 || win_top <= -10000 || win_right <= win_left || win_bottom <= win_top {
+        return false;
+    }
 
     let slot_left = target_x - DOCK_SLOT_HALF_W as i32 - 4;
     let slot_right = target_x + DOCK_SLOT_HALF_W as i32 + 4;
@@ -439,12 +525,7 @@ where
             return false;
         }
         let _guard = OverlayGuard(overlay);
-        ShowWindow(overlay, SW_SHOWNOACTIVATE);
         let mut pump_msg: MSG = zeroed();
-        while PeekMessageW(&mut pump_msg, overlay, 0, 0, PM_REMOVE) != 0 {
-            TranslateMessage(&pump_msg);
-            DispatchMessageW(&pump_msg);
-        }
 
         let screen_dc = GetDC(null_mut());
         if screen_dc.is_null() {
@@ -517,19 +598,28 @@ where
             cy: canvas_h,
         };
 
+        let _is_large_canvas = (canvas_w as i64 * canvas_h as i64) > 1_000_000;
         let mut prev_y_start: i32 = 0;
         let mut prev_y_end: i32 = -1;
         let mut first_hook_fired = false;
+        let mut restore_fired_at: Option<Instant> = None;
 
-        // Match active monitor refresh rate (60-120 Hz) with 1ms Windows timer precision
+        // Match monitor refresh rate automatically (0 = Auto) or use user-selected target FPS
+        let user_fps = ANIMATION_FPS.load(Ordering::Relaxed);
         let raw_hz = GetDeviceCaps(screen_dc, VREFRESH as i32);
-        let refresh_hz = if raw_hz >= 50 {
-            (raw_hz as f64).clamp(60.0, 120.0)
+        let monitor_hz = if raw_hz >= 30 && raw_hz <= 360 {
+            raw_hz as f64
         } else {
             60.0
         };
+        let refresh_hz = if user_fps == 0 {
+            monitor_hz
+        } else {
+            user_fps.clamp(30, 240) as f64
+        };
         let frame_budget_ms = 1000.0 / refresh_hz;
         let _timer_guard = HighResTimerGuard::acquire();
+        let _native_anim_guard = NativeAnimSuppressGuard::acquire();
 
         let anim_start = Instant::now();
         loop {
@@ -539,7 +629,8 @@ where
             } else {
                 anim_start.elapsed().as_secs_f64() * 1000.0
             };
-            let dur_ms = (GENIE_DURATION_MS_CFG.load(Ordering::Relaxed).clamp(180, 750)) as f64;
+            let base_dur_ms = (GENIE_DURATION_MS_CFG.load(Ordering::Relaxed).clamp(180, 750)) as f64;
+            let dur_ms = if is_large_canvas { base_dur_ms.min(280.0) } else { base_dur_ms };
             let raw_t = (elapsed / dur_ms).clamp(0.0, 1.0);
             let p = if reverse { 1.0 - raw_t } else { raw_t };
 
@@ -675,26 +766,70 @@ where
 
             if !first_hook_fired {
                 first_hook_fired = true;
+                ShowWindow(overlay, SW_SHOWNOACTIVATE);
                 on_first_frame();
+            }
+
+            if reverse && restore_fired_at.is_none() && raw_t >= 0.65 {
+                on_last_frame();
+                restore_fired_at = Some(Instant::now());
             }
 
             if raw_t >= 1.0 {
                 break;
             }
 
-            // Adaptive refresh-rate pacing using 1ms timer resolution (minimal CPU spin)
+            // Clean sleep pacing (zero busy-spin on CPU core)
             let frame_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
             let remain_ms = frame_budget_ms - frame_ms;
-            if remain_ms > 1.2 {
-                thread::sleep(Duration::from_millis((remain_ms - 0.5).floor() as u64));
-            }
-            while frame_start.elapsed().as_secs_f64() * 1000.0 < frame_budget_ms {
-                thread::yield_now();
+            if remain_ms >= 1.0 {
+                thread::sleep(Duration::from_millis(remain_ms.floor() as u64));
             }
         }
 
-        // Fire final hook while overlay is still visible (prevents restore flicker!)
-        on_last_frame();
+        // Fire final hook while overlay is still opaque on top, then sync with DWM vsync
+        // and cross-fade overlay out smoothly so the restored live app never blinks or flashes
+        let restore_started = match restore_fired_at {
+            Some(t) => t,
+            None => {
+                on_last_frame();
+                Instant::now()
+            }
+        };
+        if reverse {
+            // Adaptive real-time wait (not just 3 vsyncs) so Chromium/Electron/GPU apps finish
+            // painting their swapchain surface even on 120Hz/144Hz/165Hz monitors.
+            let min_wait = Duration::from_millis(35);
+            let _ = DwmFlush();
+            while restore_started.elapsed() < min_wait {
+                let _ = DwmFlush();
+                let left = min_wait.saturating_sub(restore_started.elapsed());
+                if left.is_zero() {
+                    break;
+                }
+                thread::sleep(left.min(Duration::from_millis(8)));
+            }
+            for fade_alpha in [180u8, 80u8] {
+                let fade_blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: fade_alpha,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                UpdateLayeredWindow(
+                    overlay,
+                    screen_dc,
+                    &pt_dst,
+                    &size,
+                    mem_dc,
+                    &pt_src,
+                    0,
+                    &fade_blend,
+                    ULW_ALPHA,
+                );
+                let _ = DwmFlush();
+            }
+        }
 
         SelectObject(mem_dc, old_obj);
         DeleteObject(hbm);
@@ -767,25 +902,58 @@ unsafe extern "system" fn win_event_callback(
         }
     }
 
-    if let Some(snap) = capture_window(raw_hwnd) {
-        let snap_for_anim = snap.clone();
-        store_snapshot(raw_hwnd, snap);
-        crate::shell::peek_dock(900);
-        let (dx, dy) = crate::taskbar::dock_icon_point_for_hwnd(raw_hwnd);
-        thread::spawn(move || {
-            play_genie(&snap_for_anim, dx, dy, false);
-        });
-    }
+    // Never block the OS WinEvent hook thread with synchronous PrintWindow/BitBlt capture.
+    // Dock/TopBar minimize runs Genie directly before hiding; native '-' button lets Windows
+    // minimize instantaneously with zero stutter or double-animation.
+    let _ = raw_hwnd;
 }
 
 /// Starts a background WinEvent hook listening to native window minimize buttons (`—`).
+fn seed_initial_active_hwnd() {
+    unsafe {
+        let my_pid = std::process::id();
+        let is_valid_app = |hwnd: HWND| -> bool {
+            if hwnd.is_null() || IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 {
+                return false;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 || pid == my_pid {
+                return false;
+            }
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_TOOLWINDOW) != 0 {
+                return false;
+            }
+            if !GetWindow(hwnd, GW_OWNER).is_null() {
+                return false;
+            }
+            GetWindowTextLengthW(hwnd) > 0
+        };
+
+        let fg = GetForegroundWindow();
+        if is_valid_app(fg) {
+            LAST_ACTIVE_HWND.store(fg as isize, Ordering::Relaxed);
+            return;
+        }
+        let mut cur = GetTopWindow(null_mut());
+        while !cur.is_null() {
+            if is_valid_app(cur) {
+                LAST_ACTIVE_HWND.store(cur as isize, Ordering::Relaxed);
+                return;
+            }
+            cur = GetWindow(cur, GW_HWNDNEXT);
+        }
+    }
+}
+
 pub fn start_minimize_hook() {
     if HOOK_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    if is_genie_enabled() {
-        sync_native_min_animation(true);
-    }
+    // Pre-seed active window & pre-register Genie overlay class so first interaction has 0ms cold-start
+    seed_initial_active_hwnd();
+    let _ = ensure_overlay_class();
 
     thread::spawn(|| unsafe {
         let _fg_hook = SetWinEventHook(

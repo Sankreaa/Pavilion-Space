@@ -41,6 +41,10 @@ export interface JpUiStrings {
   accuracyLabel: string;
   answeredLabel: string;
   masteredLabel: string;
+  srsDueLabel: string;
+  heatmapTitle: string;
+  weakestTitle: string;
+  weakestEmpty: string;
   resetProgress: string;
   resetDone: string;
   minUnit: string;
@@ -52,6 +56,12 @@ export interface JpUiStrings {
   dailyGoalDesc: string;
   todayProgress: string;
   goalReached: string;
+  subtitle: string;
+  dayStreakUnit: string;
+  todayUnit: string;
+  chartHiragana: string;
+  chartKatakana: string;
+  chartKanji: string;
 }
 
 const JP_I18N: Record<PavilionLang, JpUiStrings> = {
@@ -96,6 +106,10 @@ const JP_I18N: Record<PavilionLang, JpUiStrings> = {
     accuracyLabel: "Accuracy",
     answeredLabel: "Total Answered",
     masteredLabel: "Mastered",
+    srsDueLabel: "Due for Review (SRS)",
+    heatmapTitle: "14-Day Practice Heatmap",
+    weakestTitle: "Needs Practice",
+    weakestEmpty: "No weak characters yet — keep practicing!",
     resetProgress: "Reset Progress",
     resetDone: "Progress reset",
     minUnit: "min",
@@ -107,6 +121,12 @@ const JP_I18N: Record<PavilionLang, JpUiStrings> = {
     dailyGoalDesc: "Target number of questions to answer each day",
     todayProgress: "Today",
     goalReached: "Daily goal reached!",
+    subtitle: "Learn Japanese",
+    dayStreakUnit: "day streak",
+    todayUnit: "today",
+    chartHiragana: "\u3042 Hiragana",
+    chartKatakana: "\u30A2 Katakana",
+    chartKanji: "\u6F22 Kanji",
   },
   id: {
     appTitle: "Kana Pop — Belajar Jepang",
@@ -149,6 +169,10 @@ const JP_I18N: Record<PavilionLang, JpUiStrings> = {
     accuracyLabel: "Akurasi",
     answeredLabel: "Total Dijawab",
     masteredLabel: "Dikuasai",
+    srsDueLabel: "Perlu Diulang (SRS)",
+    heatmapTitle: "Heatmap Latihan 14 Hari",
+    weakestTitle: "Perlu Latihan Lagi",
+    weakestEmpty: "Belum ada huruf yang sering salah — mantap!",
     resetProgress: "Reset Progres",
     resetDone: "Progres direset",
     minUnit: "mnt",
@@ -160,6 +184,12 @@ const JP_I18N: Record<PavilionLang, JpUiStrings> = {
     dailyGoalDesc: "Jumlah soal target yang ingin dijawab setiap hari",
     todayProgress: "Hari ini",
     goalReached: "Target harian tercapai!",
+    subtitle: "Belajar Bahasa Jepang",
+    dayStreakUnit: "hari beruntun",
+    todayUnit: "hari ini",
+    chartHiragana: "\u3042 Hiragana",
+    chartKatakana: "\u30A2 Katakana",
+    chartKanji: "\u6F22 Kanji",
   },
   ja: {
     appTitle: "Kana Pop — 日本語学習",
@@ -202,6 +232,10 @@ const JP_I18N: Record<PavilionLang, JpUiStrings> = {
     accuracyLabel: "正答率",
     answeredLabel: "総回答数",
     masteredLabel: "習得済み",
+    srsDueLabel: "復習待ち (SRS)",
+    heatmapTitle: "14日間の学習ヒートマップ",
+    weakestTitle: "苦手な文字",
+    weakestEmpty: "まだ苦手な文字はありません！",
     resetProgress: "進捗をリセット",
     resetDone: "リセットしました",
     minUnit: "分",
@@ -213,6 +247,12 @@ const JP_I18N: Record<PavilionLang, JpUiStrings> = {
     dailyGoalDesc: "毎日回答する目標問題数",
     todayProgress: "今日",
     goalReached: "今日の目標を達成！",
+    subtitle: "\u65e5\u672c\u8a9e\u3092\u5b66\u307c\u3046",
+    dayStreakUnit: "\u65e5\u9023\u7d9a",
+    todayUnit: "\u4eca\u65e5",
+    chartHiragana: "\u3042 \u3072\u3089\u304c\u306a",
+    chartKatakana: "\u30A2 \u30ab\u30bf\u30ab\u30ca",
+    chartKanji: "\u6F22 \u6f22\u5b57",
   },
   ko: {
     appTitle: "Kana Pop — 일본어 학습",
@@ -255,6 +295,10 @@ const JP_I18N: Record<PavilionLang, JpUiStrings> = {
     accuracyLabel: "정확도",
     answeredLabel: "총 풀이 수",
     masteredLabel: "마스터",
+    srsDueLabel: "복습 대기 (SRS)",
+    heatmapTitle: "14일 연습 히트맵",
+    weakestTitle: "약한 문자",
+    weakestEmpty: "아직 약한 문자가 없습니다!",
     resetProgress: "진행률 초기화",
     resetDone: "초기화됨",
     minUnit: "분",
@@ -266,6 +310,12 @@ const JP_I18N: Record<PavilionLang, JpUiStrings> = {
     dailyGoalDesc: "매일 풀고 싶은 목표 문제 수",
     todayProgress: "오늘",
     goalReached: "일일 목표 달성!",
+    subtitle: "\uc77c\ubcf8\uc5b4 \ubc30\uc6b0\uae30",
+    dayStreakUnit: "\uc77c \uc5f0\uc18d",
+    todayUnit: "\uc624\ub298",
+    chartHiragana: "\u3042 \ud788\ub77c\uac00\ub098",
+    chartKatakana: "\u30A2 \uac00\ud0c0\uce74\ub098",
+    chartKanji: "\u6F22 \ud55c\uc790",
   },
 };
 

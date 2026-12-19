@@ -19,6 +19,8 @@ export default defineConfig({
         settings: resolve(import.meta.dirname, "pages/settings.html"),
         japanese: resolve(import.meta.dirname, "pages/japanese.html"),
         japaneseQuiz: resolve(import.meta.dirname, "pages/japanese-quiz.html"),
+        moodboard: resolve(import.meta.dirname, "pages/moodboard.html"),
+        startMenu: resolve(import.meta.dirname, "pages/start-menu.html"),
       },
     },
   },

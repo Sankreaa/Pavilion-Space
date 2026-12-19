@@ -123,12 +123,100 @@ export interface Translations {
   dockOpenNew: string;
   dockMinimizedTag: string;
   recycleBin: string;
+  keepAwake: string;
+  dockWindows: string;
+  quickNoteNew: string;
+  spotCmdTag: string;
+  spotCmdKeepAwake: string;
+  spotCmdCleanRam: string;
+  spotCmdMoodboard: string;
+  spotCmdKana: string;
+  spotCmdSettings: string;
+  spotCmdTrash: string;
+  dockFollowCursor: string;
+  dockFollowCursorDesc: string;
+  dockPin: string;
+  dockUnpin: string;
+  dockMinimized: string;
+  backupSection: string;
+  backupFolder: string;
+  backupFolderPlaceholder: string;
+  backupAutoDaily: string;
+  backupAutoDailyDesc: string;
+  backupNow: string;
+  backupRunning: string;
+  backupFolderSaved: string;
+  backupNever: string;
+  backupLastAt: string;
+  startMenuTitle: string;
+  winKeyHookLabel: string;
+  winKeyHookHint: string;
+  startMenuSearch: string;
+  startMenuPinned: string;
+  startMenuRecent: string;
+  startMenuAllApps: string;
+  startMenuShowAll: string;
+  startMenuShowLess: string;
+  startMenuPin: string;
+  startMenuUnpin: string;
+  startMenuHome: string;
+  startMenuDocuments: string;
+  startMenuPictures: string;
+  startMenuDownloads: string;
+  startMenuOpenFolder: string;
+  startMenuNoRecent: string;
+  startMenuNoMatches: string;
+  startMenuRecentlyAdded: string;
+  startMenuPowerLock: string;
+  startMenuPowerSleep: string;
+  startMenuPowerRestart: string;
+  startMenuPowerShutdown: string;
+  startMenuPowerQuit: string;
 
   // Settings Window
   settingsHeading: string;
   tabGeneral: string;
   tabAppearance: string;
   tabSystem: string;
+  tabDock: string;
+  dockSubtitle: string;
+  dockLivePreviewTitle: string;
+  dockTriggerTitle: string;
+  dockTriggerHover: string;
+  dockTriggerHoverDesc: string;
+  dockTriggerDodge: string;
+  dockTriggerDodgeDesc: string;
+  dockTriggerAlways: string;
+  dockTriggerAlwaysDesc: string;
+  dockHideDelayLabel: string;
+  dockHideDelayDesc: string;
+  dockIconSizingTitle: string;
+  dockIconPxLabel: string;
+  dockMaxZoomPxLabel: string;
+  dockDefaultAppsTitle: string;
+  dockDefaultBrowser: string;
+  dockDefaultBrowserDesc: string;
+  dockDefaultFiles: string;
+  dockDefaultFilesDesc: string;
+  dockDefaultTerminal: string;
+  dockDefaultTerminalDesc: string;
+  dockDefaultMusic: string;
+  dockDefaultMusicDesc: string;
+  dockDefaultEditor: string;
+  dockDefaultEditorDesc: string;
+  dockDefaultAuto: string;
+  dockDefaultManual: string;
+  tabDisplay: string;
+  displaySubtitle: string;
+  displayRefreshBtn: string;
+  displayPrimaryBadge: string;
+  displaySecondaryBadge: string;
+  displayResolutionLabel: string;
+  displayLogicalLabel: string;
+  displayScaleLabel: string;
+  displayPositionLabel: string;
+  displayNoneFound: string;
+  displayOpenWinSettings: string;
   resetDefault: string;
   quitPavilionBtn: string;
   languageLabel: string;
@@ -234,6 +322,25 @@ export interface Translations {
   titlebarExclusionsPlaceholder: string;
   addBtn: string;
   noExclusionsYet: string;
+  quickTools: string;
+  quickKana: string;
+  quickNoteShort: string;
+  quickMic: string;
+  quickMoodboard: string;
+  audioOutputFallback: string;
+  sectionDock: string;
+  sectionMotionStartup: string;
+  sectionThemeGlass: string;
+  hideCustomTitlebarLabel: string;
+  hideCustomTitlebarDesc: string;
+  customTitlebarOffsetLabel: string;
+  customTitlebarOffsetDesc: string;
+  customTitlebarAppsLabel: string;
+  customTitlebarAppsDesc: string;
+  customTitlebarAppsPlaceholder: string;
+  noCustomTitlebarApps: string;
+  summaryAutoHide: string;
+  summarySpotlight: string;
   blurLabel: string;
   topbarScaleLabel: string;
   topbarScaleDesc: string;
@@ -283,6 +390,9 @@ export interface Translations {
   paused: string;
   loadingProcesses: string;
   openTaskManager: string;
+  cleanRamBtn: string;
+  cleaningRam: string;
+  ramFreed: string;
   wifiNotConnected: string;
   networkSettings: string;
   displayBrightnessAria: string;
@@ -393,10 +503,98 @@ export const TRANSLATIONS: Record<PavilionLang, Translations> = {
     dockOpenNew: "Open New",
     dockMinimizedTag: "Minimized",
     recycleBin: "Recycle Bin",
+  keepAwake: "Keep Awake",
+  dockWindows: "Open Windows",
+  quickNoteNew: "New note",
+  spotCmdTag: "Command",
+  spotCmdKeepAwake: "Toggle Keep Awake",
+  spotCmdCleanRam: "Clean System RAM",
+  spotCmdMoodboard: "Open Moodboard",
+  spotCmdKana: "Open Kana Pop",
+  spotCmdSettings: "Open Settings",
+  spotCmdTrash: "Open Recycle Bin",
+    dockFollowCursor: "Follow Cursor Monitor",
+    dockFollowCursorDesc: "Automatically move the Dock to whichever monitor your cursor is on",
+    dockPin: "Pin to Dock",
+    dockUnpin: "Unpin from Dock",
+    dockMinimized: "Minimized",
+    backupSection: "Profile Auto-Backup",
+    backupFolder: "Backup Folder",
+    backupFolderPlaceholder: "Default: Documents\\Pavilion Backups",
+    backupAutoDaily: "Auto-Backup Daily",
+    backupAutoDailyDesc: "Save Pavilion prefs, Dock pins, Quick Notes, Kana Pop SRS & Moodboards every 24h",
+    backupNow: "Backup Now",
+    backupRunning: "Backing up...",
+    backupFolderSaved: "Backup saved",
+    backupNever: "Never",
+    backupLastAt: "Last backup",
+    startMenuTitle: "Start Menu",
+  winKeyHookLabel: "Windows Key opens Pavilion Start",
+  winKeyHookHint: "Solo tap opens Pavilion; Win+D/E/R shortcuts still work normally",
+    startMenuSearch: "Search for apps, settings, and documents",
+    startMenuPinned: "Pinned",
+    startMenuRecent: "Recent",
+    startMenuAllApps: "All apps",
+    startMenuShowAll: "Show all",
+    startMenuShowLess: "Show less",
+    startMenuPin: "Pin to Start",
+    startMenuUnpin: "Unpin from Start",
+    startMenuHome: "Home",
+    startMenuDocuments: "Documents",
+    startMenuPictures: "Pictures",
+    startMenuDownloads: "Downloads",
+    startMenuOpenFolder: "Open in Explorer",
+    startMenuNoRecent: "No recent items yet",
+    startMenuNoMatches: "No matching apps or documents",
+    startMenuRecentlyAdded: "Recently added",
+    startMenuPowerLock: "Lock",
+    startMenuPowerSleep: "Sleep",
+    startMenuPowerRestart: "Restart",
+    startMenuPowerShutdown: "Shut down",
+    startMenuPowerQuit: "Quit Pavilion",
     settingsHeading: "Pavilion Settings",
     tabGeneral: "General",
     tabAppearance: "Appearance",
     tabSystem: "System",
+    tabDock: "Dock",
+    dockSubtitle: "Dock trigger behavior, icon sizing, magnification, and default apps",
+    dockLivePreviewTitle: "LIVE DOCK PREVIEW",
+    dockTriggerTitle: "Dock Trigger Mode",
+    dockTriggerHover: "Edge Hover",
+    dockTriggerHoverDesc: "Move cursor to bottom edge",
+    dockTriggerDodge: "Smart Dodge",
+    dockTriggerDodgeDesc: "Hide only when windows overlap",
+    dockTriggerAlways: "Always Visible",
+    dockTriggerAlwaysDesc: "Stay on screen except fullscreen",
+    dockHideDelayLabel: "Dock Hide Delay",
+    dockHideDelayDesc: "Wait time before the Dock slides away after leaving",
+    dockIconSizingTitle: "ICON SIZE & MAGNIFICATION",
+    dockIconPxLabel: "Dock Icon Size",
+    dockMaxZoomPxLabel: "Max Zoom Size",
+    dockDefaultAppsTitle: "DEFAULT DOCK APPS",
+    dockDefaultBrowser: "Default Browser",
+    dockDefaultBrowserDesc: "Follow Windows default browser or choose a specific browser",
+    dockDefaultFiles: "Default File Manager",
+    dockDefaultFilesDesc: "Use File Explorer automatically or choose a custom manager",
+    dockDefaultTerminal: "Default Terminal",
+    dockDefaultTerminalDesc: "Used for quick terminal launches from the Dock",
+    dockDefaultMusic: "Default Music Player",
+    dockDefaultMusicDesc: "Leave automatic or pick your installed music app",
+    dockDefaultEditor: "Notes / Code Editor",
+    dockDefaultEditorDesc: "Choose your preferred note or code editor",
+    dockDefaultAuto: "Automatic (System)",
+    dockDefaultManual: "Not set (System)",
+    tabDisplay: "Display",
+    displaySubtitle: "Detected monitors, resolution, DPI scaling, & layout",
+    displayRefreshBtn: "Refresh",
+    displayPrimaryBadge: "Primary",
+    displaySecondaryBadge: "Secondary",
+    displayResolutionLabel: "Resolution",
+    displayLogicalLabel: "Logical",
+    displayScaleLabel: "Scale",
+    displayPositionLabel: "Position",
+    displayNoneFound: "No monitors detected.",
+    displayOpenWinSettings: "Windows Display Settings",
     resetDefault: "Reset Default",
     quitPavilionBtn: "Quit Pavilion",
     languageLabel: "Language",
@@ -475,7 +673,7 @@ export const TRANSLATIONS: Record<PavilionLang, Translations> = {
     showWorkspacePillLabel: "Workspace Mode Badge",
     showWorkspacePillDesc: "Show active Work / Gaming / Study pill in Top Bar",
     showWindowControlsLabel: "Active Window Controls (\u2014 \u25a1 \u00d7)",
-    showWindowControlsDesc: "Show Windows-style minimize, maximize, and close buttons",
+    showWindowControlsDesc: "Smart mode: show minimize, maximize, and close in Top Bar only when the app title bar is merged (no duplicates)",
     showQuickNoteLabel: "Quick Note",
     showQuickNoteDesc: "Show a lightweight scratchpad popover in the Top Bar",
     quickNoteTitle: "Quick Note",
@@ -502,6 +700,25 @@ export const TRANSLATIONS: Record<PavilionLang, Translations> = {
     titlebarExclusionsPlaceholder: "App exe name (e.g. obs64.exe)",
     addBtn: "Add",
     noExclusionsYet: "No excluded apps yet",
+    quickTools: "Quick Tools",
+    quickKana: "Kana",
+    quickNoteShort: "Note",
+    quickMic: "Mic",
+    quickMoodboard: "Moodboard",
+    audioOutputFallback: "Audio Output",
+    sectionDock: "Dock",
+    sectionMotionStartup: "Motion & Startup",
+    sectionThemeGlass: "Theme & Glass",
+    hideCustomTitlebarLabel: "Hide Custom Title Bars",
+    hideCustomTitlebarDesc: "Tuck custom PWA / Electron title bars (e.g. Gemini) behind the Top Bar when maximized",
+    customTitlebarOffsetLabel: "Custom Title Bar Offset",
+    customTitlebarOffsetDesc: "Height tucked behind the Top Bar (adjust if a thin strip remains)",
+    customTitlebarAppsLabel: "Custom Title Bar Apps",
+    customTitlebarAppsDesc: "App process or window title to merge into Top Bar (e.g. gemini, whatsapp, spotify)",
+    customTitlebarAppsPlaceholder: "App name or window title (e.g. gemini)",
+    noCustomTitlebarApps: "No custom title bar apps added",
+    summaryAutoHide: "Auto-hide",
+    summarySpotlight: "Spotlight",
     blurLabel: "Blur Intensity",
     topbarScaleLabel: "Top Bar Text Scale",
     topbarScaleDesc: "Adjust Top Bar font and icon density for your display",
@@ -551,6 +768,9 @@ export const TRANSLATIONS: Record<PavilionLang, Translations> = {
     paused: "Paused",
     loadingProcesses: "Loading processes…",
     openTaskManager: "Open Task Manager...",
+    cleanRamBtn: "Clean RAM",
+    cleaningRam: "Cleaning RAM...",
+    ramFreed: "Freed",
     wifiNotConnected: "Not connected to Wi-Fi",
     networkSettings: "Network Settings...",
     displayBrightnessAria: "Display Brightness",
@@ -659,10 +879,98 @@ export const TRANSLATIONS: Record<PavilionLang, Translations> = {
     dockOpenNew: "Buka Baru",
     dockMinimizedTag: "Dikecilkan",
     recycleBin: "Recycle Bin",
+  keepAwake: "Tetap Menyala",
+  dockWindows: "Jendela Terbuka",
+  quickNoteNew: "Catatan baru",
+  spotCmdTag: "Perintah",
+  spotCmdKeepAwake: "Aktifkan/Matikan Keep Awake",
+  spotCmdCleanRam: "Bersihkan RAM Sistem",
+  spotCmdMoodboard: "Buka Moodboard",
+  spotCmdKana: "Buka Kana Pop",
+  spotCmdSettings: "Buka Pengaturan",
+  spotCmdTrash: "Buka Recycle Bin",
+    dockFollowCursor: "Ikuti Monitor Kursor",
+    dockFollowCursorDesc: "Pindahkan Dock otomatis ke monitor tempat kursor berada",
+    dockPin: "Sematkan ke Dock",
+    dockUnpin: "Lepas dari Dock",
+    dockMinimized: "Diminimalkan",
+    backupSection: "Auto-Backup Profil",
+    backupFolder: "Folder Backup",
+    backupFolderPlaceholder: "Default: Documents\\Pavilion Backups",
+    backupAutoDaily: "Auto-Backup Harian",
+    backupAutoDailyDesc: "Simpan pengaturan Pavilion, pin Dock, Catatan, Kana Pop SRS & Moodboard tiap 24 jam",
+    backupNow: "Backup Sekarang",
+    backupRunning: "Menyimpan...",
+    backupFolderSaved: "Backup tersimpan",
+    backupNever: "Belum pernah",
+    backupLastAt: "Backup terakhir",
+    startMenuTitle: "Start Menu",
+  winKeyHookLabel: "Tombol Windows buka Start Pavilion",
+  winKeyHookHint: "Tap tunggal membuka Pavilion; shortcut Win+D/E/R tetap normal",
+    startMenuSearch: "Cari aplikasi, pengaturan, dan dokumen",
+    startMenuPinned: "Disematkan",
+    startMenuRecent: "Terbaru",
+    startMenuAllApps: "Semua aplikasi",
+    startMenuShowAll: "Tampilkan semua",
+    startMenuShowLess: "Ringkas",
+    startMenuPin: "Sematkan ke Start",
+    startMenuUnpin: "Lepas dari Start",
+    startMenuHome: "Beranda",
+    startMenuDocuments: "Dokumen",
+    startMenuPictures: "Gambar",
+    startMenuDownloads: "Unduhan",
+    startMenuOpenFolder: "Buka di Explorer",
+    startMenuNoRecent: "Belum ada file terbaru",
+    startMenuNoMatches: "Tidak ada aplikasi atau dokumen yang cocok",
+    startMenuRecentlyAdded: "Baru ditambahkan",
+    startMenuPowerLock: "Kunci",
+    startMenuPowerSleep: "Tidur",
+    startMenuPowerRestart: "Mulai ulang",
+    startMenuPowerShutdown: "Matikan",
+    startMenuPowerQuit: "Keluar Pavilion",
     settingsHeading: "Pavilion Settings",
     tabGeneral: "Umum",
     tabAppearance: "Tampilan",
     tabSystem: "Sistem",
+    tabDock: "Dock",
+    dockSubtitle: "Cara memunculkan Dock, ukuran ikon, magnifikasi, dan aplikasi default",
+    dockLivePreviewTitle: "LIVE DOCK PREVIEW",
+    dockTriggerTitle: "Cara Munculkan Dock",
+    dockTriggerHover: "Hover Tepi",
+    dockTriggerHoverDesc: "Arahkan kursor ke tepi bawah",
+    dockTriggerDodge: "Smart Dodge (Otomatis)",
+    dockTriggerDodgeDesc: "Minggir saat tertutupi jendela",
+    dockTriggerAlways: "Selalu Tampil",
+    dockTriggerAlwaysDesc: "Tetap tampil kecuali fullscreen",
+    dockHideDelayLabel: "Jeda Sembunyi Dock",
+    dockHideDelayDesc: "Waktu tunggu sebelum Dock bersembunyi saat kursor menjauh",
+    dockIconSizingTitle: "UKURAN IKON & MAGNIFIKASI",
+    dockIconPxLabel: "Ukuran Ikon Dock",
+    dockMaxZoomPxLabel: "Ukuran Zoom Maksimal",
+    dockDefaultAppsTitle: "APLIKASI DEFAULT DOCK",
+    dockDefaultBrowser: "Browser Default",
+    dockDefaultBrowserDesc: "Otomatis mengikuti browser default Windows atau pilih manual",
+    dockDefaultFiles: "File Manager Default",
+    dockDefaultFilesDesc: "Otomatis pakai File Explorer atau pilih file manager lain",
+    dockDefaultTerminal: "Terminal Default",
+    dockDefaultTerminalDesc: "Dipakai untuk peluncuran cepat terminal dari Dock",
+    dockDefaultMusic: "Pemutar Musik Default",
+    dockDefaultMusicDesc: "Kosong secara default atau pilih pemutar musik terpasang",
+    dockDefaultEditor: "Editor Catatan / Kode",
+    dockDefaultEditorDesc: "Pilih editor catatan atau kode favoritmu",
+    dockDefaultAuto: "Otomatis (Sistem)",
+    dockDefaultManual: "Belum diatur (Manual)",
+    tabDisplay: "Layar",
+    displaySubtitle: "Monitor terdeteksi, resolusi, skala DPI, & tata letak",
+    displayRefreshBtn: "Muat ulang",
+    displayPrimaryBadge: "Utama",
+    displaySecondaryBadge: "Sekunder",
+    displayResolutionLabel: "Resolusi",
+    displayLogicalLabel: "Logis",
+    displayScaleLabel: "Skala",
+    displayPositionLabel: "Posisi",
+    displayNoneFound: "Tidak ada monitor terdeteksi.",
+    displayOpenWinSettings: "Pengaturan Layar Windows",
     resetDefault: "Reset Default",
     quitPavilionBtn: "Keluar Pavilion",
     languageLabel: "Bahasa",
@@ -741,7 +1049,7 @@ export const TRANSLATIONS: Record<PavilionLang, Translations> = {
     showWorkspacePillLabel: "Badge Mode Workspace",
     showWorkspacePillDesc: "Tampilkan pill mode Kerja / Gaming / Belajar saat aktif",
     showWindowControlsLabel: "Kontrol Jendela Aktif (\u2014 \u25a1 \u00d7)",
-    showWindowControlsDesc: "Tampilkan tombol minimize, maximize, dan tutup gaya Windows",
+    showWindowControlsDesc: "Mode pintar: tampilkan tombol minimize, maximize, dan tutup di Top Bar hanya saat title bar app tergabung (tanpa tombol dobel)",
     showQuickNoteLabel: "Catatan Cepat",
     showQuickNoteDesc: "Tampilkan scratchpad ringan di Top Bar",
     quickNoteTitle: "Catatan Cepat",
@@ -768,6 +1076,25 @@ export const TRANSLATIONS: Record<PavilionLang, Translations> = {
     titlebarExclusionsPlaceholder: "Nama exe app (misal obs64.exe)",
     addBtn: "Tambah",
     noExclusionsYet: "Belum ada aplikasi yang dikecualikan",
+    quickTools: "Alat Cepat",
+    quickKana: "Kana",
+    quickNoteShort: "Catatan",
+    quickMic: "Mik",
+    quickMoodboard: "Moodboard",
+    audioOutputFallback: "Output Audio",
+    sectionDock: "Dock",
+    sectionMotionStartup: "Animasi & Startup",
+    sectionThemeGlass: "Tema & Kaca",
+    hideCustomTitlebarLabel: "Sembunyikan Title Bar Kustom",
+    hideCustomTitlebarDesc: "Gabungkan title bar PWA / Electron (mis. Gemini) di balik Top Bar saat dimaksimalkan",
+    customTitlebarOffsetLabel: "Tinggi Offset Title Bar",
+    customTitlebarOffsetDesc: "Tinggi area yang disembunyikan di balik Top Bar (geser jika masih ada garis tipis)",
+    customTitlebarAppsLabel: "Daftar App Title Bar Kustom",
+    customTitlebarAppsDesc: "Nama proses atau judul jendela untuk digabung ke Top Bar (mis. gemini, whatsapp, spotify)",
+    customTitlebarAppsPlaceholder: "Nama app atau judul jendela (mis. gemini)",
+    noCustomTitlebarApps: "Belum ada aplikasi ditambahkan",
+    summaryAutoHide: "Sembunyi otomatis",
+    summarySpotlight: "Spotlight",
     blurLabel: "Intensitas Blur",
     topbarScaleLabel: "Skala Teks Top Bar",
     topbarScaleDesc: "Atur ukuran teks dan ikon Top Bar sesuai resolusi layar",
@@ -817,6 +1144,9 @@ export const TRANSLATIONS: Record<PavilionLang, Translations> = {
     paused: "Dijeda",
     loadingProcesses: "Memuat data proses…",
     openTaskManager: "Buka Task Manager...",
+    cleanRamBtn: "Bersihkan RAM",
+    cleaningRam: "Membersihkan RAM...",
+    ramFreed: "Dibebaskan",
     wifiNotConnected: "Tidak terhubung ke Wi-Fi",
     networkSettings: "Pengaturan Jaringan...",
     displayBrightnessAria: "Kecerahan Layar",
@@ -925,10 +1255,98 @@ export const TRANSLATIONS: Record<PavilionLang, Translations> = {
     dockOpenNew: "新しく開く",
     dockMinimizedTag: "最小化中",
     recycleBin: "ごみ箱",
+  keepAwake: "スリープ防止",
+  dockWindows: "開いているウィンドウ",
+  quickNoteNew: "新規メモ",
+  spotCmdTag: "コマンド",
+  spotCmdKeepAwake: "スリープ防止を切替",
+  spotCmdCleanRam: "メモリを解放",
+  spotCmdMoodboard: "Moodboard を開く",
+  spotCmdKana: "Kana Pop を開く",
+  spotCmdSettings: "設定を開く",
+  spotCmdTrash: "ごみ箱を開く",
+    dockFollowCursor: "カーソルのモニターに追従",
+    dockFollowCursorDesc: "カーソルがあるモニターへDockを自動移動",
+    dockPin: "Dockに固定",
+    dockUnpin: "Dockから固定解除",
+    dockMinimized: "最小化",
+    backupSection: "プロファイル自動バックアップ",
+    backupFolder: "バックアップフォルダ",
+    backupFolderPlaceholder: "既定: Documents\\Pavilion Backups",
+    backupAutoDaily: "毎日自動バックアップ",
+    backupAutoDailyDesc: "設定・Dock・メモ・Kana Pop SRS・Moodboardを24時間ごとに保存",
+    backupNow: "今すぐバックアップ",
+    backupRunning: "保存中...",
+    backupFolderSaved: "保存完了",
+    backupNever: "未実行",
+    backupLastAt: "最終バックアップ",
+    startMenuTitle: "スタートメニュー",
+  winKeyHookLabel: "WindowsキーでPavilionスタート",
+  winKeyHookHint: "単押しでPavilion、Win+D/E/Rは通常通り",
+    startMenuSearch: "アプリ・設定・ドキュメントを検索",
+    startMenuPinned: "ピン留め",
+    startMenuRecent: "最近",
+    startMenuAllApps: "すべてのアプリ",
+    startMenuShowAll: "すべて表示",
+    startMenuShowLess: "折りたたむ",
+    startMenuPin: "スタートに固定",
+    startMenuUnpin: "固定解除",
+    startMenuHome: "ホーム",
+    startMenuDocuments: "ドキュメント",
+    startMenuPictures: "ピクチャ",
+    startMenuDownloads: "ダウンロード",
+    startMenuOpenFolder: "Explorerで開く",
+    startMenuNoRecent: "最近の項目はありません",
+    startMenuNoMatches: "一致する項目がありません",
+    startMenuRecentlyAdded: "最近追加",
+    startMenuPowerLock: "ロック",
+    startMenuPowerSleep: "スリープ",
+    startMenuPowerRestart: "再起動",
+    startMenuPowerShutdown: "シャットダウン",
+    startMenuPowerQuit: "Pavilionを終了",
     settingsHeading: "Pavilion 設定",
     tabGeneral: "一般",
     tabAppearance: "外観",
     tabSystem: "システム",
+    tabDock: "Dock",
+    dockSubtitle: "Dock\u306e\u8868\u793a\u65b9\u6cd5\u3001\u30a2\u30a4\u30b3\u30f3\u30b5\u30a4\u30ba\u3001\u62e1\u5927\u8868\u793a\u3001\u65e2\u5b9a\u30a2\u30d7\u30ea",
+    dockLivePreviewTitle: "LIVE DOCK PREVIEW",
+    dockTriggerTitle: "Dock\u306e\u8868\u793a\u30e2\u30fc\u30c9",
+    dockTriggerHover: "\u7aef\u30db\u30d0\u30fc",
+    dockTriggerHoverDesc: "\u753b\u9762\u4e0b\u7aef\u306b\u30ab\u30fc\u30bd\u30eb\u3092\u79fb\u52d5",
+    dockTriggerDodge: "\u30b9\u30de\u30fc\u30c8\u56de\u907f",
+    dockTriggerDodgeDesc: "\u30a6\u30a3\u30f3\u30c9\u30a6\u3068\u91cd\u306a\u308b\u6642\u3060\u3051\u96a0\u3059",
+    dockTriggerAlways: "\u5e38\u306b\u8868\u793a",
+    dockTriggerAlwaysDesc: "\u5168\u753b\u9762\u4ee5\u5916\u306f\u5e38\u306b\u8868\u793a",
+    dockHideDelayLabel: "Dock\u975e\u8868\u793a\u306e\u9045\u5ef6",
+    dockHideDelayDesc: "\u30ab\u30fc\u30bd\u30eb\u304c\u96e2\u308c\u3066\u304b\u3089\u96a0\u308c\u308b\u307e\u3067\u306e\u5f85\u6a5f\u6642\u9593",
+    dockIconSizingTitle: "\u30a2\u30a4\u30b3\u30f3\u30b5\u30a4\u30ba\u3068\u62e1\u5927",
+    dockIconPxLabel: "Dock\u30a2\u30a4\u30b3\u30f3\u30b5\u30a4\u30ba",
+    dockMaxZoomPxLabel: "\u6700\u5927\u30ba\u30fc\u30e0\u30b5\u30a4\u30ba",
+    dockDefaultAppsTitle: "DOCK\u306e\u65e2\u5b9a\u30a2\u30d7\u30ea",
+    dockDefaultBrowser: "\u65e2\u5b9a\u306e\u30d6\u30e9\u30a6\u30b6",
+    dockDefaultBrowserDesc: "Windows\u65e2\u5b9a\u30d6\u30e9\u30a6\u30b6\u307e\u305f\u306f\u624b\u52d5\u9078\u629e",
+    dockDefaultFiles: "\u65e2\u5b9a\u306e\u30d5\u30a1\u30a4\u30eb\u7ba1\u7406",
+    dockDefaultFilesDesc: "\u30a8\u30af\u30b9\u30d7\u30ed\u30fc\u30e9\u30fc\u307e\u305f\u306f\u30ab\u30b9\u30bf\u30e0\u30a2\u30d7\u30ea",
+    dockDefaultTerminal: "\u65e2\u5b9a\u306e\u30bf\u30fc\u30df\u30ca\u30eb",
+    dockDefaultTerminalDesc: "Dock\u304b\u3089\u306e\u30bf\u30fc\u30df\u30ca\u30eb\u8d77\u52d5\u306b\u4f7f\u7528",
+    dockDefaultMusic: "\u65e2\u5b9a\u306e\u97f3\u697d\u30d7\u30ec\u30fc\u30e4\u30fc",
+    dockDefaultMusicDesc: "\u30a4\u30f3\u30b9\u30c8\u30fc\u30eb\u6e08\u307f\u306e\u97f3\u697d\u30a2\u30d7\u30ea\u3092\u9078\u629e",
+    dockDefaultEditor: "\u30e1\u30e2 / \u30b3\u30fc\u30c9\u30a8\u30c7\u30a3\u30bf",
+    dockDefaultEditorDesc: "\u4f7f\u7528\u3059\u308b\u30a8\u30c7\u30a3\u30bf\u3092\u9078\u629e",
+    dockDefaultAuto: "\u81ea\u52d5 (\u30b7\u30b9\u30c6\u30e0)",
+    dockDefaultManual: "\u672a\u8a2d\u5b9a (\u624b\u52d5)",
+    tabDisplay: "ディスプレイ",
+    displaySubtitle: "検出されたモニター、解像度、DPIスケール、配置",
+    displayRefreshBtn: "更新",
+    displayPrimaryBadge: "メイン",
+    displaySecondaryBadge: "サブ",
+    displayResolutionLabel: "解像度",
+    displayLogicalLabel: "論理",
+    displayScaleLabel: "スケール",
+    displayPositionLabel: "位置",
+    displayNoneFound: "モニターが検出されませんでした。",
+    displayOpenWinSettings: "Windowsディスプレイ設定",
     resetDefault: "初期設定に戻す",
     quitPavilionBtn: "Pavilion を終了",
     languageLabel: "言語",
@@ -1034,6 +1452,25 @@ export const TRANSLATIONS: Record<PavilionLang, Translations> = {
     titlebarExclusionsPlaceholder: "\u30d7\u30ed\u30bb\u30b9\u540d (\u4f8b: obs64.exe)",
     addBtn: "\u8ffd\u52a0",
     noExclusionsYet: "\u9664\u5916\u30a2\u30d7\u30ea\u306f\u307e\u3060\u3042\u308a\u307e\u305b\u3093",
+    quickTools: "\u30af\u30a4\u30c3\u30af\u30c4\u30fc\u30eb",
+    quickKana: "\u304b\u306a",
+    quickNoteShort: "\u30e1\u30e2",
+    quickMic: "\u30de\u30a4\u30af",
+    quickMoodboard: "\u30e0\u30fc\u30c9",
+    audioOutputFallback: "\u30aa\u30fc\u30c7\u30a3\u30aa\u51fa\u529b",
+    sectionDock: "Dock",
+    sectionMotionStartup: "\u30e2\u30fc\u30b7\u30e7\u30f3\u3068\u8d77\u52d5",
+    sectionThemeGlass: "\u30c6\u30fc\u30de\u3068\u30ac\u30e9\u30b9",
+    hideCustomTitlebarLabel: "\u30ab\u30b9\u30bf\u30e0\u30bf\u30a4\u30c8\u30eb\u30d0\u30fc\u3092\u96a0\u3059",
+    hideCustomTitlebarDesc: "\u6700\u5927\u5316\u6642\u306bPWA / Electron\u306e\u30bf\u30a4\u30c8\u30eb\u30d0\u30fc\u3092\u30c8\u30c3\u30d7\u30d0\u30fc\u80cc\u9762\u306b\u7d71\u5408",
+    customTitlebarOffsetLabel: "\u30bf\u30a4\u30c8\u30eb\u30d0\u30fc\u30aa\u30d5\u30bb\u30c3\u30c8",
+    customTitlebarOffsetDesc: "\u30c8\u30c3\u30d7\u30d0\u30fc\u80cc\u9762\u306b\u96a0\u3059\u9ad8\u3055\uff08\u7d30\u3044\u7dda\u304c\u6b8b\u308b\u5834\u5408\u306b\u8abf\u6574\uff09",
+    customTitlebarAppsLabel: "\u5bfe\u8c61\u30a2\u30d7\u30ea\u4e00\u89a7",
+    customTitlebarAppsDesc: "\u7d71\u5408\u3059\u308b\u30a2\u30d7\u30ea\u540d\u307e\u305f\u306f\u30a6\u30a3\u30f3\u30c9\u30a6\u540d\uff08\u4f8b: gemini, spotify\uff09",
+    customTitlebarAppsPlaceholder: "\u30a2\u30d7\u30ea\u540d\u307e\u305f\u306f\u30bf\u30a4\u30c8\u30eb\uff08\u4f8b: gemini\uff09",
+    noCustomTitlebarApps: "\u8ffd\u52a0\u3055\u308c\u305f\u30a2\u30d7\u30ea\u306f\u3042\u308a\u307e\u305b\u3093",
+    summaryAutoHide: "\u81ea\u52d5\u975e\u8868\u793a",
+    summarySpotlight: "Spotlight",
     blurLabel: "\u307c\u304b\u3057\u5f37\u5ea6",
     topbarScaleLabel: "\u30c8\u30c3\u30d7\u30d0\u30fc\u6587\u5b57\u30b5\u30a4\u30ba",
     topbarScaleDesc: "\u30c7\u30a3\u30b9\u30d7\u30ec\u30a4\u306b\u5408\u308f\u305b\u3066\u6587\u5b57\u3068\u30a2\u30a4\u30b3\u30f3\u3092\u8abf\u6574",
@@ -1083,6 +1520,9 @@ export const TRANSLATIONS: Record<PavilionLang, Translations> = {
     paused: "一時停止",
     loadingProcesses: "プロセスを読み込み中…",
     openTaskManager: "タスクマネージャーを開く...",
+    cleanRamBtn: "RAM を解放",
+    cleaningRam: "RAM を解放中...",
+    ramFreed: "解放済み",
     wifiNotConnected: "Wi-Fi 未接続",
     networkSettings: "ネットワーク設定...",
     displayBrightnessAria: "画面の明るさ",
@@ -1191,10 +1631,98 @@ export const TRANSLATIONS: Record<PavilionLang, Translations> = {
     dockOpenNew: "새 창 열기",
     dockMinimizedTag: "최소화됨",
     recycleBin: "휴지통",
+  keepAwake: "화면 켜기 유지",
+  dockWindows: "열린 창",
+  quickNoteNew: "새 메모",
+  spotCmdTag: "명령",
+  spotCmdKeepAwake: "화면 켜기 유지 전환",
+  spotCmdCleanRam: "시스템 RAM 정리",
+  spotCmdMoodboard: "Moodboard 열기",
+  spotCmdKana: "Kana Pop 열기",
+  spotCmdSettings: "설정 열기",
+  spotCmdTrash: "휴지통 열기",
+    dockFollowCursor: "커서 모니터 따라가기",
+    dockFollowCursorDesc: "커서가 있는 모니터로 Dock을 자동 이동",
+    dockPin: "Dock에 고정",
+    dockUnpin: "Dock 고정 해제",
+    dockMinimized: "최소화됨",
+    backupSection: "프로필 자동 백업",
+    backupFolder: "백업 폴더",
+    backupFolderPlaceholder: "기본값: Documents\\Pavilion Backups",
+    backupAutoDaily: "매일 자동 백업",
+    backupAutoDailyDesc: "설정, Dock 고정, 메모, Kana Pop SRS 및 Moodboard를 24시간마다 저장",
+    backupNow: "지금 백업",
+    backupRunning: "백업 중...",
+    backupFolderSaved: "백업 완료",
+    backupNever: "없음",
+    backupLastAt: "마지막 백업",
+    startMenuTitle: "시작 메뉴",
+  winKeyHookLabel: "Windows 키로 Pavilion 시작 메뉴",
+  winKeyHookHint: "단일 입력은 Pavilion, Win+D/E/R은 기존대로 작동",
+    startMenuSearch: "앱, 설정, 문서 검색",
+    startMenuPinned: "고정됨",
+    startMenuRecent: "최근",
+    startMenuAllApps: "모든 앱",
+    startMenuShowAll: "모두 보기",
+    startMenuShowLess: "간단히 보기",
+    startMenuPin: "시작 메뉴에 고정",
+    startMenuUnpin: "고정 해제",
+    startMenuHome: "홈",
+    startMenuDocuments: "문서",
+    startMenuPictures: "사진",
+    startMenuDownloads: "다운로드",
+    startMenuOpenFolder: "탐색기에서 열기",
+    startMenuNoRecent: "최근 항목이 없습니다",
+    startMenuNoMatches: "일치하는 앱이나 문서가 없습니다",
+    startMenuRecentlyAdded: "최근 추가됨",
+    startMenuPowerLock: "잠금",
+    startMenuPowerSleep: "절전",
+    startMenuPowerRestart: "다시 시작",
+    startMenuPowerShutdown: "시스템 종료",
+    startMenuPowerQuit: "Pavilion 종료",
     settingsHeading: "Pavilion 설정",
     tabGeneral: "일반",
     tabAppearance: "화면",
     tabSystem: "시스템",
+    tabDock: "Dock",
+    dockSubtitle: "Dock \ud45c\uc2dc \ubc29\uc2dd, \uc544\uc774\ucf58 \ud06c\uae30, \ud655\ub300 \ubc0f \uae30\ubcf8 \uc571",
+    dockLivePreviewTitle: "LIVE DOCK PREVIEW",
+    dockTriggerTitle: "Dock \ud45c\uc2dc \ubaa8\ub4dc",
+    dockTriggerHover: "\uac00\uc7a5\uc790\ub9ac \ud638\ubc84",
+    dockTriggerHoverDesc: "\ud654\uba74 \ud558\ub2e8\uc73c\ub85c \ucee4\uc11c \uc774\ub3d9",
+    dockTriggerDodge: "\uc2a4\ub9c8\ud2b8 \ud68c\ud53c",
+    dockTriggerDodgeDesc: "\ucc3d\uc774 \uacb9\uce60 \ub54c\ub9cc \uc228\uae30\uae30",
+    dockTriggerAlways: "\ud56d\uc0c1 \ud45c\uc2dc",
+    dockTriggerAlwaysDesc: "\uc804\uccb4 \ud654\uba74 \uc81c\uc678 \ud56d\uc0c1 \uc720\uc9c0",
+    dockHideDelayLabel: "Dock \uc228\uae40 \uc9c0\uc5f0",
+    dockHideDelayDesc: "\ucee4\uc11c\uac00 \ubc97\uc5b4\ub09c \ud6c4 \uc228\uaca8\uc9c0\uae30\uae4c\uc9c0 \ub300\uae30 \uc2dc\uac04",
+    dockIconSizingTitle: "\uc544\uc774\ucf58 \ud06c\uae30 \ubc0f \ud655\ub300",
+    dockIconPxLabel: "Dock \uc544\uc774\ucf58 \ud06c\uae30",
+    dockMaxZoomPxLabel: "\ucd5c\ub300 \ud655\ub300 \ud06c\uae30",
+    dockDefaultAppsTitle: "DOCK \uae30\ubcf8 \uc571",
+    dockDefaultBrowser: "\uae30\ubcf8 \ube0c\ub77c\uc6b0\uc800",
+    dockDefaultBrowserDesc: "Windows \uae30\ubcf8 \ube0c\ub77c\uc6b0\uc800 \ub610\ub294 \uc9c1\uc811 \uc120\ud0dd",
+    dockDefaultFiles: "\uae30\ubcf8 \ud30c\uc77c \uad00\ub9ac\uc790",
+    dockDefaultFilesDesc: "\ud30c\uc77c \ud0d0\uc0c9\uae30 \ub610\ub294 \uc0ac\uc6a9\uc790 \uc9c0\uc815 \uc571",
+    dockDefaultTerminal: "\uae30\ubcf8 \ud130\ubbf8\ub110",
+    dockDefaultTerminalDesc: "Dock \ud130\ubbf8\ub110 \ube60\ub978 \uc2e4\ud589\uc5d0 \uc0ac\uc6a9",
+    dockDefaultMusic: "\uae30\ubcf8 \uc74c\uc545 \ud50c\ub808\uc774\uc5b4",
+    dockDefaultMusicDesc: "\uc124\uce58\ub41c \uc74c\uc545 \uc571 \uc120\ud0dd",
+    dockDefaultEditor: "\uba54\ubaa8 / \ucf54\ub4dc \ud3b8\uc9d1\uae30",
+    dockDefaultEditorDesc: "\uc120\ud638\ud558\ub294 \uba54\ubaa8 \ub610\ub294 \ucf54\ub4dc \ud3b8\uc9d1\uae30 \uc120\ud0dd",
+    dockDefaultAuto: "\uc790\ub3d9 (\uc2dc\uc2a4\ud15c)",
+    dockDefaultManual: "\ubbf8\uc124\uc815 (\uc218\ub3d9)",
+    tabDisplay: "디스플레이",
+    displaySubtitle: "감지된 모니터, 해상도, DPI 배율 및 배치",
+    displayRefreshBtn: "새로고침",
+    displayPrimaryBadge: "주 모니터",
+    displaySecondaryBadge: "보조",
+    displayResolutionLabel: "해상도",
+    displayLogicalLabel: "논리",
+    displayScaleLabel: "배율",
+    displayPositionLabel: "위치",
+    displayNoneFound: "감지된 모니터가 없습니다.",
+    displayOpenWinSettings: "Windows 디스플레이 설정",
     resetDefault: "기본값 복원",
     quitPavilionBtn: "Pavilion 종료",
     languageLabel: "언어",
@@ -1300,6 +1828,25 @@ export const TRANSLATIONS: Record<PavilionLang, Translations> = {
     titlebarExclusionsPlaceholder: "\ud504\ub85c\uc138\uc2a4 \uc774\ub984 (\uc608: obs64.exe)",
     addBtn: "\ucd94\uac00",
     noExclusionsYet: "\uc81c\uc678\ub41c \uc571\uc774 \uc5c6\uc2b5\ub2c8\ub2e4",
+    quickTools: "\ube60\ub978 \ub3c4\uad6c",
+    quickKana: "\uac00\ub098",
+    quickNoteShort: "\uba54\ubaa8",
+    quickMic: "\ub9c8\uc774\ud06c",
+    quickMoodboard: "\ubb34\ub4dc\ubcf4\ub4dc",
+    audioOutputFallback: "\uc624\ub514\uc624 \ucd9c\ub825",
+    sectionDock: "Dock",
+    sectionMotionStartup: "\ubaa8\uc158 \ubc0f \uc2dc\uc791",
+    sectionThemeGlass: "\ud14c\ub9c8 \ubc0f \uae00\ub798\uc2a4",
+    hideCustomTitlebarLabel: "\uc0ac\uc6a9\uc790 \uc9c0\uc815 \uc81c\ubaa9 \ud45c\uc2dc\uc904 \uc228\uae30\uae30",
+    hideCustomTitlebarDesc: "\ucd5c\ub300\ud654 \uc2dc PWA / Electron \uc81c\ubaa9 \ud45c\uc2dc\uc904\uc744 \uc0c1\ub2e8 \ubc14 \ub4a4\ub85c \ud1b5\ud569",
+    customTitlebarOffsetLabel: "\uc81c\ubaa9 \ud45c\uc2dc\uc904 \uc624\ud504\uc14b",
+    customTitlebarOffsetDesc: "\uc0c1\ub2e8 \ubc14 \ub4a4\ub85c \uc228\uae38 \ub192\uc774(\uc587\uc740 \uc120\uc774 \ub0a8\uc73c\uba74 \uc870\uc808)",
+    customTitlebarAppsLabel: "\ub300\uc0c1 \uc571 \ubaa9\ub85d",
+    customTitlebarAppsDesc: "\uc0c1\ub2e8 \ubc14\uc5d0 \ud1b5\ud569\ud560 \uc571 \ub610\ub294 \ucc3d \uc81c\ubaa9(\uc608: gemini, spotify)",
+    customTitlebarAppsPlaceholder: "\uc571 \uc774\ub984 \ub610\ub294 \ucc3d \uc81c\ubaa9(\uc608: gemini)",
+    noCustomTitlebarApps: "\ucd94\uac00\ub41c \uc571\uc774 \uc5c6\uc2b5\ub2c8\ub2e4",
+    summaryAutoHide: "\uc790\ub3d9 \uc228\uae40",
+    summarySpotlight: "Spotlight",
     blurLabel: "\ube14\ub7ec \uac15\ub3c4",
     topbarScaleLabel: "\uc0c1\ub2e8 \ubc14 \ud14d\uc2a4\ud2b8 \ud06c\uae30",
     topbarScaleDesc: "\ub514\uc2a4\ud50c\ub808\uc774\uc5d0 \ub9de\uac8c \uae00\uaf34\uacfc \uc544\uc774\ucf58 \ud06c\uae30 \uc870\uc815",
@@ -1349,6 +1896,9 @@ export const TRANSLATIONS: Record<PavilionLang, Translations> = {
     paused: "일시정지",
     loadingProcesses: "프로세스 불러오는 중…",
     openTaskManager: "작업 관리자 열기...",
+    cleanRamBtn: "RAM 정리",
+    cleaningRam: "RAM 정리 중...",
+    ramFreed: "확보됨",
     wifiNotConnected: "Wi-Fi에 연결되지 않음",
     networkSettings: "네트워크 설정...",
     displayBrightnessAria: "화면 밝기",

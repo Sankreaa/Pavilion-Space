@@ -2,6 +2,17 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Capability for the Pavilion Space overlay windows",
-  "windows": ["topbar", "dock", "settings", "japanese", "japanese-quiz"],
-  "permissions": ["core:default"]
+  "windows": [
+    "topbar",
+    "dock",
+    "settings",
+    "japanese",
+    "japanese-quiz",
+    "topbar-mon-*",
+    "moodboard",
+    "start-menu"
+  ],
+  "permissions": [
+    "core:default"
+  ]
 }

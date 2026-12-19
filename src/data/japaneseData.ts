@@ -30,6 +30,8 @@ export interface JpItemStat {
   correct: number;
   wrong: number;
   streak: number;
+  intervalHours?: number;
+  nextReviewAt?: number;
 }
 
 export interface JpProgress {
@@ -39,6 +41,7 @@ export interface JpProgress {
   totalWrong: number;
   dailyDate: string;
   dailyCount: number;
+  dailyHistory?: Record<string, number>;
   items: Record<string, JpItemStat>;
 }
 
@@ -300,6 +303,7 @@ export function loadJpProgress(): JpProgress {
       totalWrong: typeof p.totalWrong === "number" ? p.totalWrong : 0,
       dailyDate: today,
       dailyCount: sameDay && typeof p.dailyCount === "number" ? p.dailyCount : 0,
+      dailyHistory: p.dailyHistory && typeof p.dailyHistory === "object" ? p.dailyHistory : {},
       items: p.items && typeof p.items === "object" ? p.items : {},
     };
   } catch {
@@ -325,13 +329,16 @@ export function pickNextCard(
   const pool = getCardsForTrack(track, cfg);
   const candidates = pool.length > 1 && excludeId ? pool.filter((c) => c.id !== excludeId) : pool;
   let totalWeight = 0;
+  const now = Date.now();
   const weights = candidates.map((card) => {
     const st = progress.items[card.id];
     let w = 4;
     if (st) {
-      if (st.wrong > st.correct) w = 8;
+      const isDue = !st.nextReviewAt || st.nextReviewAt <= now;
+      if (st.wrong > st.correct) w = isDue ? 12 : 6;
+      else if (isDue) w = st.streak >= 3 ? 5 : 8;
       else if (st.streak >= 3) w = 1;
-      else w = 3;
+      else w = 2;
     }
     totalWeight += w;
     return w;
@@ -380,4 +387,79 @@ export function getTrackMastery(
     if ((progress.items[c.id]?.streak ?? 0) >= 3) mastered++;
   }
   return { mastered, total: cards.length };
+}
+
+
+const SRS_STEPS_HOURS = [4, 12, 24, 72, 168];
+
+export function computeNextSrsStat(prev: JpItemStat, isRight: boolean, now = Date.now()): JpItemStat {
+  if (!isRight) {
+    return {
+      correct: prev.correct,
+      wrong: prev.wrong + 1,
+      streak: 0,
+      intervalHours: 0,
+      nextReviewAt: now,
+    };
+  }
+  const nextStreak = prev.streak + 1;
+  const stepIdx = Math.min(nextStreak - 1, SRS_STEPS_HOURS.length - 1);
+  const intervalHours = SRS_STEPS_HOURS[stepIdx];
+  return {
+    correct: prev.correct + 1,
+    wrong: prev.wrong,
+    streak: nextStreak,
+    intervalHours,
+    nextReviewAt: now + intervalHours * 3600_000,
+  };
+}
+
+export function getDueReviewCount(
+  track: JpTrack,
+  progress: JpProgress,
+  cfg?: Pick<JpSettings, "includeDakuten" | "includeYoon">,
+): number {
+  const now = Date.now();
+  const cards = getCardsForTrack(track, cfg);
+  let due = 0;
+  for (const c of cards) {
+    const st = progress.items[c.id];
+    if (st && (st.wrong > st.correct || (st.nextReviewAt !== undefined && st.nextReviewAt <= now))) {
+      due++;
+    }
+  }
+  return due;
+}
+
+export function getWeakestCards(progress: JpProgress, limit = 8): { card: JpCard; accuracy: number; wrong: number }[] {
+  const allCards = getCardsForTrack("mixed", { includeDakuten: true, includeYoon: true });
+  const cardMap = new Map(allCards.map((c) => [c.id, c]));
+  const scored: { card: JpCard; accuracy: number; wrong: number }[] = [];
+  for (const [id, st] of Object.entries(progress.items)) {
+    if (st.wrong <= 0) continue;
+    const card = cardMap.get(id);
+    if (!card) continue;
+    const total = st.correct + st.wrong;
+    const accuracy = total > 0 ? Math.round((st.correct / total) * 100) : 0;
+    scored.push({ card, accuracy, wrong: st.wrong });
+  }
+  scored.sort((a, b) => a.accuracy - b.accuracy || b.wrong - a.wrong);
+  return scored.slice(0, limit);
+}
+
+export function getLast14DaysActivity(progress: JpProgress): { date: string; label: string; count: number }[] {
+  const hist = progress.dailyHistory ?? {};
+  const today = todayKey();
+  const res: { date: string; label: string; count: number }[] = [];
+  const base = new Date();
+  for (let i = 13; i >= 0; i--) {
+    const d = new Date(base.getFullYear(), base.getMonth(), base.getDate() - i);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    const key = `${y}-${m}-${day}`;
+    const count = key === today ? Math.max(progress.dailyCount, hist[key] ?? 0) : (hist[key] ?? 0);
+    res.push({ date: key, label: `${d.getDate()}/${d.getMonth() + 1}`, count });
+  }
+  return res;
 }

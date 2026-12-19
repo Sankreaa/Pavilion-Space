@@ -35,8 +35,6 @@ export const TopBarNetworkButton = memo(function TopBarNetworkButton({
     >
       <ArrowDownUp size={12} strokeWidth={2.2} />
       <span>{formatSpeed(stats.downBps + stats.upBps)}</span>
-      <span className="topbar__sigma">Σ</span>
-      <span>{formatBytes(stats.totalBytes)}</span>
     </button>
   );
 });
@@ -45,7 +43,7 @@ export const SystemMonitorNetworkSub = memo(function SystemMonitorNetworkSub() {
   const stats = useNetworkStats();
   return (
     <span className="topbar-monitor__sub">
-      ↓ {formatSpeed(stats.downBps)} · ↑ {formatSpeed(stats.upBps)}
+      {"\u2193"} {formatSpeed(stats.downBps)} {"\u00B7"} {"\u2191"} {formatSpeed(stats.upBps)} {"\u00B7"} {"\u03A3"} {formatBytes(stats.totalBytes)}
     </span>
   );
 });

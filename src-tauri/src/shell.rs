@@ -16,37 +16,77 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tauri::Emitter;
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_SYNCHRONIZE,
+    GetCurrentThreadId, OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_SYNCHRONIZE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, KEYEVENTF_KEYUP, VK_D, VK_LWIN, VK_N, VK_V,
+    keybd_event, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_D, VK_LWIN, VK_N, VK_RWIN, VK_V,
 };
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteW, SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
     ABM_SETPOS, APPBARDATA,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, MessageBoxW, PostMessageW, SetWindowPos,
-    ShowWindow, IDOK, MB_ICONQUESTION, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST, SWP_NOACTIVATE,
-    SWP_NOZORDER, SPI_GETWORKAREA, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SystemParametersInfoW, WM_CLOSE,
+    DispatchMessageW, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, MessageBoxW, PostMessageW, SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos,
+    ShowWindow, ShowWindowAsync, TranslateMessage, EVENT_OBJECT_CREATE,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
+    GWL_STYLE, HWND_BOTTOM, HWND_TOPMOST, IDOK, LWA_ALPHA, MB_ICONQUESTION, MB_OKCANCEL,
+    MB_SETFOREGROUND, MB_TOPMOST, MSG, SPI_GETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_THICKFRAME, SW_MAXIMIZE, SW_RESTORE,
+    CallNextHookEx, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK,
+    KBDLLHOOKSTRUCT, LLKHF_INJECTED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SystemParametersInfoW,
+    WH_KEYBOARD_LL, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmGetWindowAttribute(
+        hwnd: HWND,
+        dw_attribute: u32,
+        pv_attribute: *mut std::ffi::c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+const DWMWA_CLOAKED: u32 = 14;
+
+unsafe fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let hr = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        (&mut cloaked as *mut u32).cast(),
+        size_of::<u32>() as u32,
+    );
+    hr == 0 && cloaked != 0
+}
 
 const WATCHDOG_FLAG: &str = "--pavilion-restore-taskbar-watchdog";
 
-const LAYOUT_TICK: Duration = Duration::from_millis(750);
-const TASKBAR_CHECK_EVERY: u32 = 3;
+const LAYOUT_TICK: Duration = Duration::from_millis(1500);
+const TASKBAR_CHECK_EVERY: u32 = 1;
 const DOCK_HIDE_DELAY: Duration = Duration::from_millis(420);
 const DOCK_TRIGGER_EDGE_PX: i32 = 4;
 
 static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static WATCHER_RUNNING: AtomicBool = AtomicBool::new(false);
+static TASKBAR_HOOK_RUNNING: AtomicBool = AtomicBool::new(false);
 static WATCHDOG_SPAWNED: AtomicBool = AtomicBool::new(false);
 static CLICKTHROUGH_RUNNING: AtomicBool = AtomicBool::new(false);
 static DOCK_AUTOHIDE: AtomicBool = AtomicBool::new(true);
 static DOCK_SHOW_DELAY_MS: AtomicU32 = AtomicU32::new(0);
+static DOCK_HIDE_DELAY_MS: AtomicU32 = AtomicU32::new(420);
+// 0 = Hover Edge (auto-hide), 1 = Smart Dodge (hide only when window overlaps/maximized), 2 = Always Visible
+static DOCK_TRIGGER_MODE: AtomicU32 = AtomicU32::new(0);
+static DOCK_FOLLOW_CURSOR: AtomicBool = AtomicBool::new(false);
+static DOCK_SCREEN_BOTTOM: AtomicI32 = AtomicI32::new(0);
 static TOPBAR_TABBED_HIDE: AtomicBool = AtomicBool::new(false);
 static TOPBAR_PEEKING: AtomicBool = AtomicBool::new(false);
 static TOPBAR_EXPANDED: AtomicBool = AtomicBool::new(false);
@@ -56,6 +96,55 @@ pub fn set_dock_show_delay_ms(ms: u32) -> u32 {
     let clamped = ms.min(500);
     DOCK_SHOW_DELAY_MS.store(clamped, Ordering::Relaxed);
     clamped
+}
+
+pub fn set_dock_hide_delay_ms(ms: u32) -> u32 {
+    let clamped = ms.clamp(150, 1500);
+    DOCK_HIDE_DELAY_MS.store(clamped, Ordering::Relaxed);
+    clamped
+}
+
+pub fn set_dock_trigger_mode(mode: u32) -> u32 {
+    let clamped = mode.min(2);
+    DOCK_TRIGGER_MODE.store(clamped, Ordering::Relaxed);
+    clamped
+}
+
+unsafe fn foreground_overlaps_dock(dock_top: i32, dock_bottom: i32, mon_left: i32, mon_right: i32) -> bool {
+    let fg = GetForegroundWindow();
+    if fg.is_null() || IsWindow(fg) == 0 || IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 {
+        return false;
+    }
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(fg, &mut pid);
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let mut cls = [0u16; 64];
+    let clen = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32);
+    if clen > 0 {
+        let name = String::from_utf16_lossy(&cls[..clen as usize]);
+        if name == "Progman" || name == "WorkerW" || name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd" {
+            return false;
+        }
+    }
+    let mut r: RECT = std::mem::zeroed();
+    if GetWindowRect(fg, &mut r) == 0 {
+        return false;
+    }
+    let horiz_overlap = r.right > mon_left + 4 && r.left < mon_right - 4;
+    if !horiz_overlap {
+        return false;
+    }
+    if IsZoomed(fg) != 0 {
+        return true;
+    }
+    r.bottom >= dock_top && r.top <= dock_bottom
+}
+
+pub fn set_dock_follow_cursor(enabled: bool) -> bool {
+    DOCK_FOLLOW_CURSOR.store(enabled, Ordering::Relaxed);
+    enabled
 }
 
 pub fn is_native_taskbar_hidden() -> bool {
@@ -72,6 +161,7 @@ pub fn set_native_taskbar_hidden(hidden: bool) -> bool {
 }
 static DOCK_VISIBLE: AtomicBool = AtomicBool::new(true);
 static DOCK_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+static START_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 static PILL_LEFT: AtomicI32 = AtomicI32::new(0);
@@ -90,7 +180,14 @@ struct OverlayTarget {
 
 static TOPBAR_TARGET: Mutex<Option<OverlayTarget>> = Mutex::new(None);
 static DOCK_TARGET: Mutex<Option<OverlayTarget>> = Mutex::new(None);
-static EXTRA_TOPBARS: Mutex<Vec<OverlayTarget>> = Mutex::new(Vec::new());
+#[derive(Clone, Copy)]
+struct SecondaryTopbar {
+    target: OverlayTarget,
+    mon_h: i32,
+    hidden: bool,
+}
+
+static EXTRA_TOPBARS: Mutex<Vec<SecondaryTopbar>> = Mutex::new(Vec::new());
 
 #[inline]
 fn wide(text: &str) -> Vec<u16> {
@@ -166,6 +263,10 @@ pub fn set_dock_menu_open(open: bool) {
     DOCK_MENU_OPEN.store(open, Ordering::SeqCst);
 }
 
+pub fn set_start_menu_open(open: bool) {
+    START_MENU_OPEN.store(open, Ordering::SeqCst);
+}
+
 /* -------------------------------------------------------------------------- */
 /* Overlay geometry                                                           */
 /* -------------------------------------------------------------------------- */
@@ -208,7 +309,7 @@ pub fn place_topbar(hwnd: isize, x: i32, y: i32, width: i32, height: i32) {
     );
 }
 
-pub fn add_secondary_topbar(hwnd: isize, x: i32, y: i32, width: i32, height: i32) {
+pub fn add_secondary_topbar(hwnd: isize, x: i32, y: i32, width: i32, mon_h: i32, height: i32) {
     let target = OverlayTarget {
         hwnd,
         x,
@@ -217,7 +318,11 @@ pub fn add_secondary_topbar(hwnd: isize, x: i32, y: i32, width: i32, height: i32
         height,
     };
     if let Ok(mut guard) = EXTRA_TOPBARS.lock() {
-        guard.push(target);
+        guard.push(SecondaryTopbar {
+            target,
+            mon_h,
+            hidden: false,
+        });
     }
     move_window(&target);
 }
@@ -238,9 +343,9 @@ pub fn set_topbar_height_for_hwnd(hwnd: isize, height_phys: i32) {
     }
     if hwnd != 0 {
         if let Ok(mut guard) = EXTRA_TOPBARS.lock() {
-            if let Some(target) = guard.iter_mut().find(|t| t.hwnd == hwnd) {
-                target.height = clamped;
-                let copy = *target;
+            if let Some(sec) = guard.iter_mut().find(|s| s.target.hwnd == hwnd) {
+                sec.target.height = clamped;
+                let copy = sec.target;
                 drop(guard);
                 move_window(&copy);
             }
@@ -315,8 +420,10 @@ fn enforce_targets() {
         }
     }
     if let Ok(guard) = EXTRA_TOPBARS.lock() {
-        for target in guard.iter() {
-            enforce_one(target);
+        for sec in guard.iter() {
+            if !sec.hidden {
+                enforce_one(&sec.target);
+            }
         }
     }
 }
@@ -328,41 +435,7 @@ fn enforce_targets() {
 pub fn is_foreground_fullscreen(mon_x: i32, mon_y: i32, mon_w: i32, mon_h: i32) -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return false;
-        }
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 || pid == std::process::id() {
-            return false;
-        }
-
-        let mut class_buf = [0u16; 32];
-        let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
-        if len > 0 {
-            let slice = &class_buf[..len as usize];
-            if utf16_eq_ascii(slice, "Progman")
-                || utf16_eq_ascii(slice, "WorkerW")
-                || utf16_eq_ascii(slice, "Shell_TrayWnd")
-            {
-                return false;
-            }
-        }
-
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        if GetWindowRect(hwnd, &mut rect) == 0 {
-            return false;
-        }
-
-        rect.left <= mon_x
-            && rect.top <= mon_y
-            && rect.right >= mon_x + mon_w
-            && rect.bottom >= mon_y + mon_h
+        is_window_fullscreen_on_rect(hwnd, mon_x, mon_y, mon_w, mon_h)
     }
 }
 
@@ -379,7 +452,7 @@ fn sync_topbar_visibility() {
         if let Some(target) = *guard {
             if target.hwnd != 0 {
                 unsafe {
-                    ShowWindow(
+                    ShowWindowAsync(
                         target.hwnd as HWND,
                         if should_hide { SW_HIDE } else { SW_SHOWNOACTIVATE },
                     );
@@ -414,6 +487,138 @@ pub fn set_fullscreen_active(active: bool) {
     sync_topbar_visibility();
 }
 
+/// Checks fullscreen state independently for every secondary monitor and hides/shows only that monitor's Top Bar.
+
+fn is_window_fullscreen_on_rect(hwnd: HWND, mon_x: i32, mon_y: i32, mon_w: i32, mon_h: i32) -> bool {
+    unsafe {
+        if hwnd.is_null()
+            || IsWindow(hwnd) == 0
+            || IsWindowVisible(hwnd) == 0
+            || IsIconic(hwnd) != 0
+            || is_window_cloaked(hwnd)
+        {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+
+        // Never misclassify a maximized window whose titlebar Pavilion merged
+        if crate::taskbar::is_merged_hwnd(hwnd as isize) {
+            return false;
+        }
+
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW) != 0 {
+            return false;
+        }
+
+        let mut class_buf = [0u16; 32];
+        let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if len > 0 {
+            let slice = &class_buf[..len as usize];
+            if utf16_eq_ascii(slice, "Progman")
+                || utf16_eq_ascii(slice, "WorkerW")
+                || utf16_eq_ascii(slice, "Shell_TrayWnd")
+                || utf16_eq_ascii(slice, "Shell_SecondaryTrayWnd")
+            {
+                return false;
+            }
+        }
+
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        // Normal maximized windows (including custom-titlebar apps like File Explorer, Chrome, VS Code)
+        // retain WS_CAPTION and/or WS_THICKFRAME; true F11/DirectX fullscreen strips both.
+        if IsZoomed(hwnd) != 0 && ((style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME) != 0) {
+            return false;
+        }
+
+        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return false;
+        }
+
+        rect.left <= mon_x + 2
+            && rect.top <= mon_y + 2
+            && rect.right >= mon_x + mon_w - 2
+            && rect.bottom >= mon_y + mon_h - 2
+    }
+}
+
+/// Checks whether ANY visible top-level window is currently fullscreen on the given monitor rect,
+/// even if the user clicked another monitor (keeps secondary Top Bar hidden over unfocused fullscreen video).
+pub fn has_fullscreen_window_on_monitor(mon_x: i32, mon_y: i32, mon_w: i32, mon_h: i32) -> bool {
+    struct Probe {
+        mon_x: i32,
+        mon_y: i32,
+        mon_w: i32,
+        mon_h: i32,
+        found: bool,
+    }
+    unsafe extern "system" fn check(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let probe = &mut *(lparam as *mut Probe);
+        if is_window_fullscreen_on_rect(hwnd, probe.mon_x, probe.mon_y, probe.mon_w, probe.mon_h) {
+            probe.found = true;
+            return 0; // stop enumeration early
+        }
+        1
+    }
+    let mut probe = Probe { mon_x, mon_y, mon_w, mon_h, found: false };
+    unsafe {
+        EnumWindows(Some(check), &mut probe as *mut Probe as LPARAM);
+    }
+    probe.found
+}
+
+/// Returns true if the primary monitor OR any secondary monitor has an active fullscreen window.
+pub fn is_any_monitor_fullscreen(mon_x: i32, mon_y: i32, mon_w: i32, mon_h: i32) -> bool {
+    if is_foreground_fullscreen(mon_x, mon_y, mon_w, mon_h) {
+        return true;
+    }
+    if let Ok(guard) = EXTRA_TOPBARS.lock() {
+        for sec in guard.iter() {
+            if sec.hidden
+                || has_fullscreen_window_on_monitor(
+                    sec.target.x,
+                    sec.target.y,
+                    sec.target.width,
+                    sec.mon_h,
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn sync_secondary_fullscreen() {
+    if let Ok(mut guard) = EXTRA_TOPBARS.lock() {
+        for sec in guard.iter_mut() {
+            if sec.target.hwnd == 0 {
+                continue;
+            }
+            let fs_here = has_fullscreen_window_on_monitor(
+                sec.target.x,
+                sec.target.y,
+                sec.target.width,
+                sec.mon_h,
+            );
+            if fs_here != sec.hidden {
+                sec.hidden = fs_here;
+                unsafe {
+                    ShowWindowAsync(
+                        sec.target.hwnd as HWND,
+                        if fs_here { SW_HIDE } else { SW_SHOWNOACTIVATE },
+                    );
+                }
+            }
+        }
+    }
+}
+
 /* -------------------------------------------------------------------------- */
 /* Native taskbar replacement                                                 */
 /* -------------------------------------------------------------------------- */
@@ -441,11 +646,50 @@ fn tray_windows() -> Vec<HWND> {
     list
 }
 
+fn is_tray_class(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return false;
+    }
+    let slice = &buf[..len as usize];
+    utf16_eq_ascii(slice, "Shell_TrayWnd") || utf16_eq_ascii(slice, "Shell_SecondaryTrayWnd")
+}
+
+/// Hard-hides a native Windows taskbar HWND with 0% layered opacity + SW_HIDE + SWP_HIDEWINDOW
+/// so even a 1-frame Windows force-show (Win key, fullscreen exit, explorer restart) is 100% invisible.
+fn suppress_tray_hwnd(hwnd: HWND) {
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return;
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_LAYERED) == 0 {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED) as i32);
+        }
+        SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+        ShowWindow(hwnd, SW_HIDE);
+        SetWindowPos(
+            hwnd,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+        );
+    }
+}
+
 fn hide_visible_tray_windows() {
     for hwnd in tray_windows() {
-        if unsafe { IsWindowVisible(hwnd) } != 0 {
-            unsafe {
-                ShowWindow(hwnd, SW_HIDE);
+        unsafe {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if IsWindowVisible(hwnd) != 0 || (ex & WS_EX_LAYERED) == 0 {
+                suppress_tray_hwnd(hwnd);
             }
         }
     }
@@ -455,14 +699,98 @@ fn show_tray_windows() {
     for hwnd in tray_windows() {
         if unsafe { IsWindow(hwnd) } != 0 {
             unsafe {
+                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                if (ex & WS_EX_LAYERED) != 0 {
+                    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED) as i32);
+                }
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
             }
         }
     }
 }
 
+unsafe extern "system" fn taskbar_guard_cb(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if id_object != 0 || !TASKBAR_HIDDEN.load(Ordering::Relaxed) {
+        return;
+    }
+    if is_tray_class(hwnd) {
+        suppress_tray_hwnd(hwnd);
+    }
+}
+
+/// 0ms event-driven WinEvent guard: intercepts any Windows attempt to show or recreate
+/// Shell_TrayWnd / Shell_SecondaryTrayWnd (Win key, fullscreen exit, sleep wake, explorer restart).
+fn start_taskbar_guard_hook() {
+    if TASKBAR_HOOK_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    thread::spawn(|| unsafe {
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let _h_create = SetWinEventHook(
+            EVENT_OBJECT_CREATE,
+            EVENT_OBJECT_CREATE,
+            std::ptr::null_mut(),
+            Some(taskbar_guard_cb),
+            0,
+            0,
+            flags,
+        );
+        let _h_show = SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            std::ptr::null_mut(),
+            Some(taskbar_guard_cb),
+            0,
+            0,
+            flags,
+        );
+        let _h_loc = SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            std::ptr::null_mut(),
+            Some(taskbar_guard_cb),
+            0,
+            0,
+            flags,
+        );
+        let _h_fg = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            std::ptr::null_mut(),
+            Some(taskbar_guard_cb),
+            0,
+            0,
+            flags,
+        );
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+}
+
 pub fn hide_native_taskbar() {
     TASKBAR_HIDDEN.store(true, Ordering::SeqCst);
+    start_taskbar_guard_hook();
     hide_visible_tray_windows();
 }
 
@@ -544,10 +872,18 @@ fn register_appbar(hwnd: HWND, edge: u32, rect: RECT) -> bool {
         if SHAppBarMessage(ABM_NEW, &mut data) == 0 {
             return false;
         }
+        let want_h = (rect.bottom - rect.top).max(1);
         data.uEdge = edge;
         data.rc = rect;
         SHAppBarMessage(ABM_QUERYPOS, &mut data);
         data.uEdge = edge;
+        data.rc.left = rect.left;
+        data.rc.right = rect.right;
+        if edge == ABE_TOP {
+            data.rc.bottom = data.rc.top + want_h;
+        } else if edge == ABE_BOTTOM {
+            data.rc.top = data.rc.bottom - want_h;
+        }
         SHAppBarMessage(ABM_SETPOS, &mut data);
         true
     }
@@ -578,6 +914,20 @@ pub fn register_appbars(
             bottom: screen_h,
         };
         register_appbar(dock_hwnd as HWND, ABE_BOTTOM, bottom_rect);
+    }
+    // Also reserve top work-area on every secondary monitor so maximized windows never hide behind their Top Bar
+    if let Ok(guard) = EXTRA_TOPBARS.lock() {
+        for sec in guard.iter() {
+            if sec.target.hwnd != 0 && sec.target.height > 0 {
+                let sec_rect = RECT {
+                    left: sec.target.x,
+                    top: sec.target.y,
+                    right: sec.target.x + sec.target.width,
+                    bottom: sec.target.y + sec.target.height,
+                };
+                register_appbar(sec.target.hwnd as HWND, ABE_TOP, sec_rect);
+            }
+        }
     }
 }
 
@@ -611,6 +961,11 @@ fn remove_appbars() {
             }
         }
     }
+    if let Ok(mut guard) = EXTRA_TOPBARS.lock() {
+        for sec in guard.drain(..) {
+            remove_appbar(sec.target.hwnd);
+        }
+    }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -632,6 +987,7 @@ pub fn start_dock_clickthrough(
     PILL_TOP.store(pill_top, Ordering::SeqCst);
     PILL_RIGHT.store(pill_right, Ordering::SeqCst);
     PILL_BOTTOM.store(pill_bottom, Ordering::SeqCst);
+    DOCK_SCREEN_BOTTOM.store(screen_bottom, Ordering::SeqCst);
 
     let initial_visible = !is_autohide_dock();
     DOCK_VISIBLE.store(initial_visible, Ordering::SeqCst);
@@ -646,11 +1002,20 @@ pub fn start_dock_clickthrough(
         let mut top_leave_since: Option<Instant> = None;
         let mut last_cursor = (i32::MIN, i32::MIN);
         let mut cursor_idle_since = Instant::now();
+        let mut primary_dock_origin: Option<(i32, i32, i32)> = DOCK_TARGET
+            .lock()
+            .ok()
+            .and_then(|g| g.map(|t| (t.x, t.y, screen_bottom)));
+        let mut active_mon_rect: Option<(i32, i32, i32, i32)> = None;
 
         while CLICKTHROUGH_RUNNING.load(Ordering::Relaxed) {
             let fullscreen = FULLSCREEN_ACTIVE.load(Ordering::Relaxed);
             let autohide = DOCK_AUTOHIDE.load(Ordering::Relaxed);
-            let menu_open = DOCK_MENU_OPEN.load(Ordering::Relaxed);
+            let sm_open = START_MENU_OPEN.load(Ordering::Relaxed);
+            if sm_open && WIN_HOOK_ENABLED.load(Ordering::Relaxed) {
+                dismiss_native_start_menu();
+            }
+            let menu_open = DOCK_MENU_OPEN.load(Ordering::Relaxed) || sm_open;
 
             let mut cursor = POINT { x: 0, y: 0 };
             let ok = unsafe { GetCursorPos(&mut cursor) } != 0;
@@ -659,22 +1024,80 @@ pub fn start_dock_clickthrough(
                 cursor_idle_since = Instant::now();
             }
 
+            if ok && !menu_open {
+                let follow = DOCK_FOLLOW_CURSOR.load(Ordering::Relaxed);
+                if follow {
+                    let hmon = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+                    if !hmon.is_null() {
+                        let mut info = MONITORINFO {
+                            cbSize: size_of::<MONITORINFO>() as u32,
+                            rcMonitor: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                            rcWork: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                            dwFlags: 0,
+                        };
+                        if unsafe { GetMonitorInfoW(hmon, &mut info) } != 0 {
+                            let mr = info.rcMonitor;
+                            let key = (mr.left, mr.top, mr.right, mr.bottom);
+                            if active_mon_rect != Some(key) {
+                                if let Some(target) = DOCK_TARGET.lock().ok().and_then(|g| *g) {
+                                    if primary_dock_origin.is_none() {
+                                        primary_dock_origin = Some((target.x, target.y, DOCK_SCREEN_BOTTOM.load(Ordering::Relaxed)));
+                                    }
+                                    let mon_w = (mr.right - mr.left).max(1);
+                                    let new_x = mr.left + (mon_w - target.width) / 2;
+                                    let new_y = mr.bottom - target.height;
+                                    let old_pill_w = (PILL_RIGHT.load(Ordering::Relaxed) - PILL_LEFT.load(Ordering::Relaxed)).clamp(160, mon_w);
+                                    let old_pill_h = (PILL_BOTTOM.load(Ordering::Relaxed) - PILL_TOP.load(Ordering::Relaxed)).clamp(48, target.height.max(64));
+                                    let new_pill_l = mr.left + (mon_w - old_pill_w) / 2;
+                                    place_dock(target.hwnd, new_x, new_y, target.width, target.height);
+                                    PILL_LEFT.store(new_pill_l, Ordering::Relaxed);
+                                    PILL_RIGHT.store(new_pill_l + old_pill_w, Ordering::Relaxed);
+                                    PILL_TOP.store(mr.bottom - old_pill_h, Ordering::Relaxed);
+                                    PILL_BOTTOM.store(mr.bottom, Ordering::Relaxed);
+                                    DOCK_SCREEN_BOTTOM.store(mr.bottom, Ordering::Relaxed);
+                                    active_mon_rect = Some(key);
+                                }
+                            }
+                        }
+                    }
+                } else if active_mon_rect.is_some() {
+                    if let (Some((px, py, pbottom)), Some(target)) = (
+                        primary_dock_origin,
+                        DOCK_TARGET.lock().ok().and_then(|g| *g),
+                    ) {
+                        let old_pill_w = (PILL_RIGHT.load(Ordering::Relaxed) - PILL_LEFT.load(Ordering::Relaxed)).max(160);
+                        let old_pill_h = (PILL_BOTTOM.load(Ordering::Relaxed) - PILL_TOP.load(Ordering::Relaxed)).clamp(48, target.height.max(64));
+                        let new_pill_l = px + (target.width - old_pill_w) / 2;
+                        place_dock(target.hwnd, px, py, target.width, target.height);
+                        PILL_LEFT.store(new_pill_l, Ordering::Relaxed);
+                        PILL_RIGHT.store(new_pill_l + old_pill_w, Ordering::Relaxed);
+                        PILL_TOP.store(pbottom - old_pill_h, Ordering::Relaxed);
+                        PILL_BOTTOM.store(pbottom, Ordering::Relaxed);
+                        DOCK_SCREEN_BOTTOM.store(pbottom, Ordering::Relaxed);
+                    }
+                    active_mon_rect = None;
+                }
+            }
+
             let left = PILL_LEFT.load(Ordering::Relaxed);
             let right = PILL_RIGHT.load(Ordering::Relaxed);
             let top = PILL_TOP.load(Ordering::Relaxed);
-            let bottom = PILL_BOTTOM.load(Ordering::Relaxed);
+            let _bottom = PILL_BOTTOM.load(Ordering::Relaxed);
+            let cur_bottom = DOCK_SCREEN_BOTTOM.load(Ordering::Relaxed);
 
             let inside_pill = ok
                 && cursor.x >= left - 16
                 && cursor.x < right + 16
                 && cursor.y >= top - 18
-                && cursor.y <= screen_bottom;
-            let at_bottom_edge = ok && cursor.y >= screen_bottom - DOCK_TRIGGER_EDGE_PX;
+                && cursor.y <= cur_bottom;
+            let at_bottom_edge = ok
+                && cursor.y >= cur_bottom - DOCK_TRIGGER_EDGE_PX
+                && cursor.y <= cur_bottom + 2;
             let near_pill = ok
                 && cursor.x >= left - 18
                 && cursor.x < right + 18
                 && cursor.y >= top - 16
-                && cursor.y <= screen_bottom;
+                && cursor.y <= cur_bottom;
 
             if fullscreen {
                 if visible {
@@ -683,10 +1106,19 @@ pub fn start_dock_clickthrough(
                     DOCK_VISIBLE.store(false, Ordering::Relaxed);
                     let _ = dock.emit("pavilion://dock-visibility", false);
                 }
-            } else if !autohide {
+            } else if !autohide || DOCK_TRIGGER_MODE.load(Ordering::Relaxed) == 2 {
                 if !visible {
                     visible = true;
                     leave_since = None;
+                    DOCK_VISIBLE.store(true, Ordering::Relaxed);
+                    let _ = dock.emit("pavilion://dock-visibility", true);
+                }
+            } else if DOCK_TRIGGER_MODE.load(Ordering::Relaxed) == 1
+                && !unsafe { foreground_overlaps_dock(top, cur_bottom, left - 200, right + 200) }
+            {
+                leave_since = None;
+                if !visible {
+                    visible = true;
                     DOCK_VISIBLE.store(true, Ordering::Relaxed);
                     let _ = dock.emit("pavilion://dock-visibility", true);
                 }
@@ -721,7 +1153,7 @@ pub fn start_dock_clickthrough(
                     leave_since = None;
                 } else {
                     let started = *leave_since.get_or_insert_with(Instant::now);
-                    if started.elapsed() >= DOCK_HIDE_DELAY {
+                    if started.elapsed() >= Duration::from_millis(DOCK_HIDE_DELAY_MS.load(Ordering::Relaxed) as u64) {
                         visible = false;
                         leave_since = None;
                         DOCK_VISIBLE.store(false, Ordering::Relaxed);
@@ -774,11 +1206,11 @@ pub fn start_dock_clickthrough(
 
             let cursor_idle = cursor_idle_since.elapsed() >= Duration::from_millis(400);
             let sleep_ms = if fullscreen {
-                120
+                250
             } else if cursor_idle && !inside_pill && !near_pill && !at_bottom_edge && !menu_open {
-                100
+                180
             } else if !visible && !near_pill && !at_bottom_edge && !menu_open {
-                60
+                90
             } else {
                 16
             };
@@ -788,6 +1220,49 @@ pub fn start_dock_clickthrough(
 }
 
 #[inline]
+/// Re-positions primary Top Bar, Dock, AppBars, and click-through pill bounds live
+/// whenever screen resolution, DPI scaling, or primary monitor geometry changes.
+pub fn relayout_primary_overlays(
+    phys_x: i32,
+    phys_y: i32,
+    phys_w: i32,
+    phys_h: i32,
+    top_phys_h: i32,
+    dock_x_phys: i32,
+    dock_y_phys: i32,
+    dock_phys_w: i32,
+    dock_phys_h: i32,
+    dock_reserved_phys: i32,
+    pill_top: i32,
+    pill_bottom: i32,
+) {
+    let top_hwnd = TOPBAR_TARGET
+        .lock()
+        .ok()
+        .and_then(|g| g.map(|t| t.hwnd))
+        .unwrap_or(0);
+    let dock_hwnd = DOCK_TARGET
+        .lock()
+        .ok()
+        .and_then(|g| g.map(|t| t.hwnd))
+        .unwrap_or(0);
+
+    if top_hwnd != 0 {
+        place_topbar(top_hwnd, phys_x, phys_y, phys_w, top_phys_h);
+    }
+    if dock_hwnd != 0 {
+        place_dock(dock_hwnd, dock_x_phys, dock_y_phys, dock_phys_w, dock_phys_h);
+        PILL_TOP.store(pill_top, Ordering::Relaxed);
+        PILL_BOTTOM.store(pill_bottom, Ordering::Relaxed);
+        DOCK_SCREEN_BOTTOM.store(phys_y + phys_h, Ordering::Relaxed);
+    }
+    if TASKBAR_HIDDEN.load(Ordering::Relaxed) && top_hwnd != 0 && dock_hwnd != 0 {
+        remove_appbars();
+        register_appbars(top_hwnd, dock_hwnd, phys_w, phys_h, top_phys_h, dock_reserved_phys);
+        hide_visible_tray_windows();
+    }
+}
+
 pub fn update_dock_pill_bounds(pill_left: i32, pill_right: i32) {
     PILL_LEFT.store(pill_left, Ordering::Relaxed);
     PILL_RIGHT.store(pill_right, Ordering::Relaxed);
@@ -807,6 +1282,7 @@ pub fn dock_pill_bounds() -> Option<(i32, i32)> {
 pub fn shutdown() {
     CLICKTHROUGH_RUNNING.store(false, Ordering::SeqCst);
     WATCHER_RUNNING.store(false, Ordering::SeqCst);
+    stop_win_key_hook();
     remove_appbars();
     restore_native_taskbar();
 }
@@ -826,7 +1302,24 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     }
 }
 
+struct StaComGuard(bool);
+impl StaComGuard {
+    fn enter() -> Self {
+        Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() })
+    }
+}
+impl Drop for StaComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 fn shell_open(target: &str, args: Option<&str>) -> bool {
+    let _com = StaComGuard::enter();
     let file = wide(target);
     let params = args.map(wide);
     let verb = wide("open");
@@ -948,8 +1441,14 @@ pub fn has_open_explorer_window() -> bool {
     found
 }
 
-pub fn confirm_quit() -> bool {
-    let text = wide("Keluar dari Pavilion Space?\nTaskbar Windows akan ditampilkan kembali.");
+pub fn confirm_quit(lang: &str) -> bool {
+    let msg = match lang.trim().to_ascii_lowercase().as_str() {
+        "id" => "Keluar dari Pavilion Space?\nTaskbar Windows akan ditampilkan kembali.",
+        "ja" => "\u{30D1}\u{30D3}\u{30EA}\u{30AA}\u{30F3} (Pavilion Space) \u{3092}\u{7D42}\u{4E86}\u{3057}\u{307E}\u{3059}\u{304B}\u{FF1F}\nWindows\u{30BF}\u{30B9}\u{30AF}\u{30D0}\u{30FC}\u{304C}\u{518D}\u{8868}\u{793A}\u{3055}\u{308C}\u{307E}\u{3059}\u{3002}",
+        "ko" => "Pavilion Space\u{B97C} \u{C885}\u{B8CC}\u{D558}\u{C2DC}\u{ACA0}\u{C2B5}\u{B2C8}\u{AE4C}?\nWindows \u{C791}\u{C5C5} \u{D45C}\u{C2DC}\u{C904}\u{C774} \u{B2E4}\u{C2DC} \u{D45C}\u{C2DC}\u{B429}\u{B2C8}\u{B2E4}.",
+        _ => "Quit Pavilion Space?\nThe Windows taskbar will be restored.",
+    };
+    let text = wide(msg);
     let caption = wide("Pavilion Space");
     let result = unsafe {
         MessageBoxW(
@@ -1112,6 +1611,154 @@ fn collect_shortcuts(dir: &std::path::Path, out: &mut Vec<SpotlightApp>, seen: &
     }
 }
 
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartMenuRecentItem {
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+    pub modified_secs: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartMenuProfile {
+    pub username: String,
+    pub recent: Vec<StartMenuRecentItem>,
+}
+
+fn ensure_spotlight_index() -> &'static Vec<SpotlightApp> {
+    SPOTLIGHT_INDEX.get_or_init(|| {
+        let mut apps = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Ok(pd) = std::env::var("ProgramData") {
+            let p = std::path::Path::new(&pd).join("Microsoft\\Windows\\Start Menu\\Programs");
+            collect_shortcuts(&p, &mut apps, &mut seen, 0);
+        }
+        if let Ok(ad) = std::env::var("APPDATA") {
+            let p = std::path::Path::new(&ad).join("Microsoft\\Windows\\Start Menu\\Programs");
+            collect_shortcuts(&p, &mut apps, &mut seen, 0);
+        }
+        apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        apps
+    })
+}
+
+pub fn get_all_start_menu_apps() -> Vec<SpotlightApp> {
+    ensure_spotlight_index().clone()
+}
+
+pub fn get_start_menu_profile() -> StartMenuProfile {
+    let username = std::env::var("USERNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "User".to_string());
+
+    let mut recent: Vec<StartMenuRecentItem> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Ok(ad) = std::env::var("APPDATA") {
+        let recent_dir = std::path::Path::new(&ad).join("Microsoft\\Windows\\Recent");
+        if let Ok(entries) = std::fs::read_dir(recent_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    continue;
+                }
+                let is_lnk = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("lnk"))
+                    .unwrap_or(false);
+                if !is_lnk {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let trimmed = stem.trim();
+                if trimmed.is_empty() || trimmed.starts_with("http") {
+                    continue;
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                if !seen.insert(lower.clone()) {
+                    continue;
+                }
+                let modified_secs = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let kind = if lower.ends_with(".png")
+                    || lower.ends_with(".jpg")
+                    || lower.ends_with(".jpeg")
+                    || lower.ends_with(".webp")
+                    || lower.ends_with(".gif")
+                    || lower.ends_with(".mp4")
+                {
+                    "media".to_string()
+                } else {
+                    "doc".to_string()
+                };
+                recent.push(StartMenuRecentItem {
+                    name: trimmed.to_string(),
+                    path: path.to_string_lossy().to_string(),
+                    kind,
+                    modified_secs,
+                });
+            }
+        }
+    }
+
+    recent.sort_by(|a, b| b.modified_secs.cmp(&a.modified_secs));
+    recent.truncate(24);
+
+    StartMenuProfile { username, recent }
+}
+
+pub fn open_user_folder(kind: &str) -> Result<(), String> {
+    let profile = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string());
+    let base = std::path::Path::new(&profile);
+    let target = match kind {
+        "documents" => base.join("Documents"),
+        "pictures" => base.join("Pictures"),
+        "downloads" => base.join("Downloads"),
+        _ => base.to_path_buf(),
+    };
+    let s = target.to_string_lossy().to_string();
+    if shell_open("explorer.exe", Some(&s)) {
+        Ok(())
+    } else {
+        Err("Failed to open folder".to_string())
+    }
+}
+
+pub fn power_action(action: &str) -> Result<(), String> {
+    let ok = match action {
+        "lock" => shell_open("rundll32.exe", Some("user32.dll,LockWorkStation")),
+        "sleep" => shell_open("rundll32.exe", Some("powrprof.dll,SetSuspendState 0,1,0")),
+        "restart" => Command::new("shutdown")
+            .args(["/r", "/t", "0"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .is_ok(),
+        "shutdown" => Command::new("shutdown")
+            .args(["/s", "/t", "0"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .is_ok(),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("Unsupported or failed power action: {action}"))
+    }
+}
+
 pub fn search_spotlight_apps(query: &str) -> Vec<SpotlightApp> {
     let index = SPOTLIGHT_INDEX.get_or_init(|| {
         let mut apps = Vec::new();
@@ -1165,4 +1812,218 @@ pub fn launch_file_path(path: &str) {
             SW_SHOWNORMAL,
         );
     }
+}
+/* -------------------------------------------------------------------------- */
+/* Low-level Windows Key hook -> Pavilion Start Menu (solo tap only)          */
+/* -------------------------------------------------------------------------- */
+
+static WIN_HOOK_ENABLED: AtomicBool = AtomicBool::new(true);
+static WIN_HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static WIN_DOWN: AtomicBool = AtomicBool::new(false);
+static WIN_PENDING_DOWN: AtomicBool = AtomicBool::new(false);
+static WIN_COMBO: AtomicBool = AtomicBool::new(false);
+static WIN_DOWN_VK: AtomicU32 = AtomicU32::new(0);
+static WIN_DOWN_EXT: AtomicBool = AtomicBool::new(false);
+static WIN_HOOK_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+static WIN_HOOK_STARTED: AtomicBool = AtomicBool::new(false);
+static WIN_LOG_TX: OnceLock<std::sync::mpsc::SyncSender<String>> = OnceLock::new();
+
+fn log_winkey(msg: String) {
+    let tx = WIN_LOG_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(128);
+        thread::Builder::new()
+            .name("pavilion-winkey-log".into())
+            .spawn(move || {
+                use std::io::Write;
+                let path = std::env::temp_dir().join("pavilion-winkey.log");
+                while let Ok(line) = rx.recv() {
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                        let _ = writeln!(f, "{line}");
+                    }
+                }
+            })
+            .ok();
+        tx
+    });
+    let _ = tx.try_send(msg);
+}
+
+/// Immediately hides Windows 11's native StartMenuExperienceHost overlay if it popped up
+/// despite the low-level Win-key hook (e.g. Windows 11 24H2/25H2 or third-party hook chains).
+pub fn dismiss_native_start_menu() -> bool {
+    const WM_CANCELMODE_MSG: u32 = 0x001F;
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+        if IsWindowVisible(hwnd) == 0 || is_window_cloaked(hwnd) {
+            return 1;
+        }
+        let mut cls = [0u16; 64];
+        let clen = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+        if clen <= 0 {
+            return 1;
+        }
+        let cls_name = String::from_utf16_lossy(&cls[..clen as usize]);
+        if cls_name != "Windows.UI.Core.CoreWindow"
+            && cls_name != "ApplicationFrameWindow"
+            && cls_name != "XamlExplorerHostIslandWindow"
+        {
+            return 1;
+        }
+        if let Some(exe) = crate::taskbar::exe_path_for_hwnd(hwnd as isize) {
+            if exe.to_ascii_lowercase().ends_with("\\startmenuexperiencehost.exe") {
+                PostMessageW(hwnd, WM_CANCELMODE_MSG, 0, 0);
+                ShowWindowAsync(hwnd, SW_HIDE);
+                let found = &mut *(lparam as *mut bool);
+                *found = true;
+            }
+        }
+        1
+    }
+    let mut dismissed = false;
+    unsafe {
+        EnumWindows(Some(enum_cb), (&mut dismissed as *mut bool) as LPARAM);
+    }
+    if dismissed {
+        log_winkey("dismiss_native_start_menu=HIDDEN".to_string());
+    }
+    dismissed
+}
+
+pub fn set_win_key_hook_enabled(enabled: bool) {
+    WIN_HOOK_ENABLED.store(enabled, Ordering::Relaxed);
+    if !enabled {
+        WIN_DOWN.store(false, Ordering::Relaxed);
+        WIN_PENDING_DOWN.store(false, Ordering::Relaxed);
+        WIN_COMBO.store(false, Ordering::Relaxed);
+    }
+}
+
+pub fn stop_win_key_hook() {
+    let tid = WIN_HOOK_THREAD_ID.swap(0, Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            PostThreadMessageW(tid, WM_QUIT, 0, 0);
+        }
+    }
+}
+
+unsafe extern "system" fn win_key_hook_proc(
+    n_code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if n_code >= 0 && lparam != 0 {
+        let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+        // Ignore injected events (including our own 0xCF + VK_LWIN mask batch and Win+D/N/V shortcuts)
+        if (kb.flags & LLKHF_INJECTED) == 0 {
+            let vk = kb.vkCode as u16;
+            let msg = wparam as u32;
+            let is_win = vk == VK_LWIN || vk == VK_RWIN;
+            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            let ext_flag = if (kb.flags & 1) != 0 { KEYEVENTF_EXTENDEDKEY } else { 0 };
+
+            let en = WIN_HOOK_ENABLED.load(Ordering::Relaxed);
+            let fs = FULLSCREEN_ACTIVE.load(Ordering::Relaxed);
+            let sm = START_MENU_OPEN.load(Ordering::Relaxed);
+            let bypass = !en || (fs && !sm);
+
+            if is_win {
+                log_winkey(format!(
+                    "pt_evt msg=0x{:X} vk=0x{:X} flags=0x{:X} en={} fs={} sm={} bypass={} wd={} wc={}",
+                    msg,
+                    vk,
+                    kb.flags,
+                    en,
+                    fs,
+                    sm,
+                    bypass,
+                    WIN_DOWN.load(Ordering::Relaxed),
+                    WIN_COMBO.load(Ordering::Relaxed),
+                ));
+            }
+
+            if bypass {
+                WIN_DOWN.store(false, Ordering::SeqCst);
+                WIN_COMBO.store(false, Ordering::SeqCst);
+            } else if is_win && is_down {
+                // Microsoft PowerToys pattern: let VK_LWIN/VK_RWIN key-down pass through natively
+                // so all Win+* combos (Win+Shift+S, Win+D, Win+Tab, Win+L, Win+Arrows) work untouched.
+                if !WIN_DOWN.swap(true, Ordering::SeqCst) {
+                    WIN_COMBO.store(false, Ordering::SeqCst);
+                    WIN_DOWN_VK.store(vk as u32, Ordering::SeqCst);
+                    WIN_DOWN_EXT.store(ext_flag != 0, Ordering::SeqCst);
+                }
+            } else if !is_win && is_down && WIN_DOWN.load(Ordering::SeqCst) {
+                // Any other key pressed while Win is held marks this as a native Windows combo.
+                WIN_COMBO.store(true, Ordering::SeqCst);
+            } else if is_win && is_up {
+                let was_down = WIN_DOWN.swap(false, Ordering::SeqCst);
+                let was_combo = WIN_COMBO.swap(false, Ordering::SeqCst);
+                if was_down && !was_combo {
+                    // Microsoft PowerToys target_state.cpp pattern:
+                    // Atomically inject reserved VK 0xCF down+up followed by Win key-up, then swallow
+                    // the original hardware Win key-up (return 1). Because win32k sees 0xCF before
+                    // Win key-up in one atomic batch, it never fires SC_TASKLIST / Windows Start Menu.
+                    const VK_MASK_POWERTOYS: u16 = 0xCF;
+                    let make_input = |code: u16, flags: u32| INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: code,
+                                wScan: 0,
+                                dwFlags: flags,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    };
+                    let seq = [
+                        make_input(VK_MASK_POWERTOYS, 0),
+                        make_input(VK_MASK_POWERTOYS, KEYEVENTF_KEYUP),
+                        make_input(vk, ext_flag | KEYEVENTF_KEYUP),
+                    ];
+                    SendInput(seq.len() as u32, seq.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+
+                    if let Some(app) = WIN_HOOK_APP.get().cloned() {
+                        thread::spawn(move || {
+                            crate::toggle_start_menu_from_hook(app);
+                        });
+                    }
+                    return 1;
+                }
+            }
+        }
+    }
+    CallNextHookEx(std::ptr::null_mut(), n_code, wparam, lparam)
+}
+
+pub fn start_win_key_hook(app: tauri::AppHandle) {
+    let _ = WIN_HOOK_APP.set(app);
+    if WIN_HOOK_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    thread::Builder::new()
+        .name("pavilion-winkey-hook".into())
+        .spawn(|| unsafe {
+            let tid = GetCurrentThreadId();
+            WIN_HOOK_THREAD_ID.store(tid, Ordering::SeqCst);
+            let hmod = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+            let hook: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_key_hook_proc), hmod, 0);
+            if hook.is_null() {
+                log_winkey("SetWindowsHookExW FAILED (null)".to_string());
+                WIN_HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+                WIN_HOOK_STARTED.store(false, Ordering::SeqCst);
+                return;
+            }
+            log_winkey("SetWindowsHookExW OK".to_string());
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            UnhookWindowsHookEx(hook);
+            WIN_HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+            WIN_HOOK_STARTED.store(false, Ordering::SeqCst);
+        })
+        .ok();
 }

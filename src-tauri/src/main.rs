@@ -5,5 +5,8 @@ fn main() {
     if pavilion_space_lib::handle_watchdog_mode() {
         return;
     }
+    if !pavilion_space_lib::acquire_single_instance_lock() {
+        return;
+    }
     pavilion_space_lib::run()
 }

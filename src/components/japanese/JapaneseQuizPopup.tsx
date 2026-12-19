@@ -2,6 +2,7 @@
 import { Check, Lightbulb, Sparkles, X } from "lucide-react";
 import {
   buildChoices,
+  computeNextSrsStat,
   loadJpProgress,
   loadJpSettings,
   pickNextCard,
@@ -83,13 +84,13 @@ export function JapaneseQuizPopup() {
       totalWrong: progress.totalWrong + (isRight ? 0 : 1),
       dailyDate: today,
       dailyCount: prevDaily + 1,
+      dailyHistory: {
+        ...(progress.dailyHistory ?? {}),
+        [today]: prevDaily + 1,
+      },
       items: {
         ...progress.items,
-        [card.id]: {
-          correct: prevStat.correct + (isRight ? 1 : 0),
-          wrong: prevStat.wrong + (isRight ? 0 : 1),
-          streak: isRight ? prevStat.streak + 1 : 0,
-        },
+        [card.id]: computeNextSrsStat(prevStat, isRight),
       },
     };
     setProgress(nextProgress);

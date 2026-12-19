@@ -1,3 +1,4 @@
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { PavilionLang } from "../i18n/translations";
 import { useEffect, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
@@ -39,6 +40,8 @@ export interface MediaInfo {
   title: string;
   artist: string;
   playing: boolean;
+  position_secs?: number | null;
+  duration_secs?: number | null;
 }
 
 export type MediaAction = "play_pause" | "next" | "prev";
@@ -97,6 +100,12 @@ export interface TrayItem {
   icon: string | null;
 }
 
+export interface WindowEntry {
+  hwnd: number;
+  title: string;
+  minimized: boolean;
+}
+
 export interface TaskbarItem {
   id: string;
   label: string;
@@ -106,6 +115,7 @@ export interface TaskbarItem {
   minimized: boolean;
   pinned: boolean;
   hwnd: number | null;
+  windows: WindowEntry[];
 }
 
 interface RawTaskbarItem {
@@ -117,6 +127,7 @@ interface RawTaskbarItem {
   minimized: boolean;
   pinned: boolean;
   hwnd: number | null;
+  windows?: WindowEntry[];
 }
 
 export type DockAction = "minimized" | "restored" | "focused" | "launched";
@@ -208,6 +219,7 @@ function mapTaskbarItems(raw: RawTaskbarItem[]): TaskbarItem[] {
     minimized: item.minimized,
     pinned: item.pinned,
     hwnd: item.hwnd,
+    windows: Array.isArray(item.windows) ? item.windows : [],
   }));
 }
 
@@ -327,7 +339,7 @@ export function useSystemMonitor(active: boolean): SystemMonitorStats | null {
     };
 
     poll();
-    const timer = window.setInterval(poll, 1500);
+    const timer = window.setInterval(poll, 2500);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -440,6 +452,37 @@ export function useActiveWindowTitle(): string {
   return title;
 }
 
+export function useActiveWindowIcon(): string | null {
+  const [icon, setIcon] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+
+    let cancelled = false;
+    let unlisten: UnlistenFn | null = null;
+
+    void invoke<string | null>("active_window_icon")
+      .then((next) => {
+        if (!cancelled) setIcon(next ?? null);
+      })
+      .catch(() => {});
+
+    void listen<string | null>("pavilion://active-window-icon", (event) => {
+      if (!cancelled) setIcon(event.payload ?? null);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  return icon;
+}
+
 export function useDockVisible(): boolean {
   const [visible, setVisible] = useState<boolean>(() => !isTauri());
 
@@ -528,6 +571,22 @@ export async function activateTaskbarItem(
 
 export function launchDockApp(id: string): void {
   if (!isTauri()) return;
+  const defaults = readPavilionPrefs().defaultApps;
+  const customMap: Record<string, string | undefined> = {
+    browser: defaults?.browser,
+    files: defaults?.files,
+    terminal: defaults?.terminal,
+    music: defaults?.music,
+    notes: defaults?.editor,
+    editor: defaults?.editor,
+  };
+  const custom = customMap[id]?.trim();
+  if (custom) {
+    void invoke("launch_file_path", { path: custom }).catch(() => {
+      void invoke("launch_dock_app", { id }).catch(() => {});
+    });
+    return;
+  }
   void invoke("launch_dock_app", { id }).catch((error) => {
     console.warn(`Pavilion: could not launch dock app "${id}"`, error);
   });
@@ -643,6 +702,16 @@ export type DockStyle = "rounded" | "pill" | "minimal";
 export type SpotlightHotkeyCombo = "alt+space" | "ctrl+space" | "ctrl+alt+space" | "off";
 export type TopbarScale = "compact" | "normal" | "large";
 
+export type DockTriggerMode = "hover" | "dodge" | "always";
+
+export interface DockDefaultApps {
+  browser: string;
+  files: string;
+  terminal: string;
+  music: string;
+  editor: string;
+}
+
 export interface PavilionPrefs {
   language: PavilionLang;
   dockMagnification: boolean;
@@ -658,6 +727,11 @@ export interface PavilionPrefs {
   reduceMotion: boolean;
   genieDurationMs: 280 | 410 | 550;
   dockShowDelayMs: 0 | 150;
+  dockFollowCursor: boolean;
+  interceptWinKey: boolean;
+  backupDir: string;
+  autoBackupDaily: boolean;
+  lastBackupAt: number;
   showNowPlaying: boolean;
   mergeTitlebar: boolean;
   autohideTopbarTabbed: boolean;
@@ -669,10 +743,18 @@ export interface PavilionPrefs {
   showActiveApp: boolean;
   showQuickNote: boolean;
   titlebarExcludedApps: string[];
+  customTitlebarTuckEnabled: boolean;
+  customTitlebarTuckApps: string[];
+  customTitlebarTuckHeight: number;
   blurPx: number;
   topbarScale: TopbarScale;
   clockSeconds: boolean;
   showWeekday: boolean;
+  dockTriggerMode: DockTriggerMode;
+  dockHideDelayMs: number;
+  dockIconPx: number;
+  dockMaxZoomPx: number;
+  defaultApps: DockDefaultApps;
 }
 
 export const PAVILION_ACCENTS = [
@@ -699,9 +781,14 @@ export const DEFAULT_PAVILION_PREFS: PavilionPrefs = {
   reduceMotion: false,
   genieDurationMs: 410,
   dockShowDelayMs: 0,
+  dockFollowCursor: false,
+  interceptWinKey: true,
+  backupDir: "",
+  autoBackupDaily: false,
+  lastBackupAt: 0,
   showNowPlaying: true,
   mergeTitlebar: true,
-  autohideTopbarTabbed: true,
+  autohideTopbarTabbed: false,
   spotlightHotkey: "alt+space",
   showFocusPill: true,
   showKanaPop: true,
@@ -710,10 +797,24 @@ export const DEFAULT_PAVILION_PREFS: PavilionPrefs = {
   showActiveApp: true,
   showQuickNote: true,
   titlebarExcludedApps: [],
+  customTitlebarTuckEnabled: true,
+  customTitlebarTuckApps: ["gemini", "afterfx"],
+  customTitlebarTuckHeight: 38,
   blurPx: 22,
   topbarScale: "normal",
   clockSeconds: false,
   showWeekday: false,
+  dockTriggerMode: "hover",
+  dockHideDelayMs: 420,
+  dockIconPx: 38,
+  dockMaxZoomPx: 56,
+  defaultApps: {
+    browser: "",
+    files: "",
+    terminal: "",
+    music: "",
+    editor: "",
+  },
 };
 
 const PREFS_KEY = "pavilion_prefs_v1";
@@ -726,6 +827,8 @@ export function applyPavilionAppearance(prefs: PavilionPrefs): void {
   root.dataset.reduceMotion = prefs.reduceMotion ? "true" : "false";
   const alpha = Math.max(0.65, Math.min(1, prefs.opacity / 100));
   root.style.setProperty("--pavilion-accent", prefs.accent);
+  root.style.setProperty("--accent", prefs.accent);
+  root.style.colorScheme = prefs.theme === "light" ? "light" : "dark";
   root.style.setProperty("--accent-green", prefs.accent);
   const blur = Math.max(0, Math.min(30, Math.round(prefs.blurPx)));
   root.dataset.topbarScale = prefs.topbarScale;
@@ -819,6 +922,26 @@ export function readPavilionPrefs(): PavilionPrefs {
         parsed.dockShowDelayMs === 0 || parsed.dockShowDelayMs === 150
           ? parsed.dockShowDelayMs
           : DEFAULT_PAVILION_PREFS.dockShowDelayMs,
+      dockFollowCursor:
+        typeof parsed.dockFollowCursor === "boolean"
+          ? parsed.dockFollowCursor
+          : DEFAULT_PAVILION_PREFS.dockFollowCursor,
+      interceptWinKey:
+        typeof parsed.interceptWinKey === "boolean"
+          ? parsed.interceptWinKey
+          : DEFAULT_PAVILION_PREFS.interceptWinKey,
+      backupDir:
+        typeof parsed.backupDir === "string"
+          ? parsed.backupDir
+          : DEFAULT_PAVILION_PREFS.backupDir,
+      autoBackupDaily:
+        typeof parsed.autoBackupDaily === "boolean"
+          ? parsed.autoBackupDaily
+          : DEFAULT_PAVILION_PREFS.autoBackupDaily,
+      lastBackupAt:
+        typeof parsed.lastBackupAt === "number" && Number.isFinite(parsed.lastBackupAt)
+          ? parsed.lastBackupAt
+          : DEFAULT_PAVILION_PREFS.lastBackupAt,
       showNowPlaying:
         typeof parsed.showNowPlaying === "boolean"
           ? parsed.showNowPlaying
@@ -827,10 +950,24 @@ export function readPavilionPrefs(): PavilionPrefs {
         typeof parsed.mergeTitlebar === "boolean"
           ? parsed.mergeTitlebar
           : DEFAULT_PAVILION_PREFS.mergeTitlebar,
-      autohideTopbarTabbed:
-        typeof parsed.autohideTopbarTabbed === "boolean"
+      autohideTopbarTabbed: (() => {
+        const migKey = "pavilion.migrated.autohideTopbarTabbedOff.v1";
+        try {
+          if (!localStorage.getItem(migKey)) {
+            localStorage.setItem(migKey, "1");
+            if (parsed.autohideTopbarTabbed === true) {
+              parsed.autohideTopbarTabbed = false;
+              localStorage.setItem(PREFS_KEY, JSON.stringify(parsed));
+            }
+            return false;
+          }
+        } catch {
+          // ignore storage errors
+        }
+        return typeof parsed.autohideTopbarTabbed === "boolean"
           ? parsed.autohideTopbarTabbed
-          : DEFAULT_PAVILION_PREFS.autohideTopbarTabbed,
+          : DEFAULT_PAVILION_PREFS.autohideTopbarTabbed;
+      })(),
       spotlightHotkey:
         parsed.spotlightHotkey === "alt+space" ||
         parsed.spotlightHotkey === "ctrl+space" ||
@@ -865,6 +1002,15 @@ export function readPavilionPrefs(): PavilionPrefs {
       titlebarExcludedApps: Array.isArray(parsed.titlebarExcludedApps)
         ? parsed.titlebarExcludedApps.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
         : DEFAULT_PAVILION_PREFS.titlebarExcludedApps,
+      customTitlebarTuckEnabled: typeof parsed.customTitlebarTuckEnabled === "boolean"
+        ? parsed.customTitlebarTuckEnabled
+        : DEFAULT_PAVILION_PREFS.customTitlebarTuckEnabled,
+      customTitlebarTuckApps: Array.isArray(parsed.customTitlebarTuckApps)
+        ? parsed.customTitlebarTuckApps.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : DEFAULT_PAVILION_PREFS.customTitlebarTuckApps,
+      customTitlebarTuckHeight: typeof parsed.customTitlebarTuckHeight === "number" && Number.isFinite(parsed.customTitlebarTuckHeight)
+        ? Math.max(20, Math.min(72, Math.round(parsed.customTitlebarTuckHeight)))
+        : DEFAULT_PAVILION_PREFS.customTitlebarTuckHeight,
       blurPx:
         typeof parsed.blurPx === "number" && Number.isFinite(parsed.blurPx)
           ? Math.max(0, Math.min(30, Math.round(parsed.blurPx)))
@@ -909,6 +1055,17 @@ export function setGenieDurationMs(ms: number): void {
 export function setDockShowDelayMs(ms: number): void {
   if (!isTauri()) return;
   void invoke<number>("set_dock_show_delay_ms", { ms }).catch(() => {});
+}
+
+export function setDockHideDelayMs(ms: number): void {
+  if (!isTauri()) return;
+  void invoke<number>("set_dock_hide_delay_ms", { ms }).catch(() => {});
+}
+
+export function setDockTriggerMode(mode: DockTriggerMode): void {
+  if (!isTauri()) return;
+  const code = mode === "dodge" ? 1 : mode === "always" ? 2 : 0;
+  void invoke<number>("set_dock_trigger_mode", { mode: code }).catch(() => {});
 }
 
 export async function getTaskbarHidden(): Promise<boolean> {
@@ -991,11 +1148,16 @@ export function usePavilionPrefs(): [
       const detail = (e as CustomEvent<PavilionPrefs>).detail;
       setPrefs(detail ?? readPavilionPrefs());
     };
+    const onRefresh = () => setPrefs(readPavilionPrefs());
     window.addEventListener("storage", onStorage);
     window.addEventListener(PREFS_EVENT, onLocal);
+    window.addEventListener("focus", onRefresh);
+    document.addEventListener("visibilitychange", onRefresh);
     return () => {
       window.removeEventListener("storage", onStorage);
       window.removeEventListener(PREFS_EVENT, onLocal);
+      window.removeEventListener("focus", onRefresh);
+      document.removeEventListener("visibilitychange", onRefresh);
     };
   }, []);
 
@@ -1012,6 +1174,15 @@ export function usePavilionPrefs(): [
       if (typeof patch.dockShowDelayMs === "number") {
         setDockShowDelayMs(patch.dockShowDelayMs);
       }
+      if (typeof patch.dockHideDelayMs === "number") {
+        setDockHideDelayMs(patch.dockHideDelayMs);
+      }
+      if (typeof patch.dockTriggerMode === "string") {
+        setDockTriggerMode(patch.dockTriggerMode);
+      }
+      if (typeof patch.dockFollowCursor === "boolean") {
+        setDockFollowCursor(patch.dockFollowCursor);
+      }
       return next;
     });
   };
@@ -1022,6 +1193,9 @@ export function usePavilionPrefs(): [
     setGenieEnabled(DEFAULT_PAVILION_PREFS.genieEnabled);
     setGenieDurationMs(DEFAULT_PAVILION_PREFS.genieDurationMs);
     setDockShowDelayMs(DEFAULT_PAVILION_PREFS.dockShowDelayMs);
+    setDockHideDelayMs(DEFAULT_PAVILION_PREFS.dockHideDelayMs);
+    setDockTriggerMode(DEFAULT_PAVILION_PREFS.dockTriggerMode);
+    setDockFollowCursor(DEFAULT_PAVILION_PREFS.dockFollowCursor);
   };
 
   return [prefs, update, reset];
@@ -1029,7 +1203,8 @@ export function usePavilionPrefs(): [
 
 export function quitPavilion(): void {
   if (!isTauri()) return;
-  void invoke("quit_app").catch(() => {});
+  const lang = readPavilionPrefs().language;
+  void invoke("quit_app", { lang }).catch(() => {});
 }
 
 export function formatSpeed(bytesPerSecond: number): string {
@@ -1053,6 +1228,30 @@ export function formatBytes(bytes: number): string {
     return `${(bytes / 1024).toFixed(1)} KB`;
   }
   return `${Math.max(0, Math.round(bytes))} B`;
+}
+
+export function openMoodboardWindow(): void {
+  if (!isTauri()) return;
+  void invoke("open_moodboard_window").catch(() => {});
+}
+
+export async function loadMoodboards(): Promise<string | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<string | null>("load_moodboards");
+  } catch {
+    return null;
+  }
+}
+
+export async function saveMoodboards(data: string): Promise<boolean> {
+  if (!isTauri()) return false;
+  try {
+    await invoke("save_moodboards", { data });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function openJapaneseWindow(): void {
@@ -1131,6 +1330,22 @@ export function trimMemoryNow(): void {
   void invoke("trim_memory_now").catch(() => {});
 }
 
+export interface RamCleanResult {
+  before_used_bytes: number;
+  after_used_bytes: number;
+  freed_bytes: number;
+  processes_trimmed: number;
+}
+
+export async function cleanSystemRam(): Promise<RamCleanResult | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<RamCleanResult>("clean_system_ram");
+  } catch {
+    return null;
+  }
+}
+
 export type WorkspaceMode = "default" | "work" | "gaming" | "study";
 
 export const WORKSPACE_MODE_KEY = "pavilion.workspaceMode";
@@ -1172,25 +1387,39 @@ export function useWorkspaceMode(): [WorkspaceMode, (next: WorkspaceMode) => voi
 export interface ActiveWindowState {
   hasWindow: boolean;
   maximized: boolean;
+  merged: boolean;
 }
 
 interface RawActiveWindowState {
   has_window: boolean;
   maximized: boolean;
+  merged?: boolean;
 }
 
 export function useActiveWindowState(): ActiveWindowState {
-  const [state, setState] = useState<ActiveWindowState>({ hasWindow: false, maximized: false });
+  const [state, setState] = useState<ActiveWindowState>({ hasWindow: false, maximized: false, merged: false });
 
   useEffect(() => {
     if (!isTauri()) return;
+    let cancelled = false;
     let unlisten: UnlistenFn | null = null;
+    void invoke<RawActiveWindowState>("active_window_state")
+      .then((res) => {
+        if (!cancelled && res) {
+          setState({ hasWindow: res.has_window, maximized: res.maximized, merged: Boolean(res.merged) });
+        }
+      })
+      .catch(() => {});
     void listen<RawActiveWindowState>("pavilion://active-window-state", (e) => {
-      setState({ hasWindow: e.payload.has_window, maximized: e.payload.maximized });
+      if (!cancelled) {
+        setState({ hasWindow: e.payload.has_window, maximized: e.payload.maximized, merged: Boolean(e.payload.merged) });
+      }
     }).then((fn) => {
-      unlisten = fn;
+      if (cancelled) fn();
+      else unlisten = fn;
     });
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, []);
@@ -1217,13 +1446,16 @@ export function setAutohideTopbarTabbed(enabled: boolean): void {
 export function useSpotlightHotkey(onTrigger: () => void): void {
   useEffect(() => {
     if (!isTauri()) return;
+    let cancelled = false;
     let unlisten: UnlistenFn | null = null;
     void listen("pavilion://open-spotlight", () => {
-      onTrigger();
+      if (!cancelled) onTrigger();
     }).then((fn) => {
-      unlisten = fn;
+      if (cancelled) fn();
+      else unlisten = fn;
     });
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, [onTrigger]);
@@ -1260,7 +1492,187 @@ export function setSpotlightHotkey(combo: SpotlightHotkeyCombo): void {
   void invoke("set_spotlight_hotkey", { combo }).catch(() => {});
 }
 
+export function setCustomTitlebarTuckConfig(enabled: boolean, apps: string[], heightPx: number): void {
+  if (!isTauri()) return;
+  invoke("set_custom_titlebar_tuck_config", { enabled, apps, heightPx }).catch(() => {});
+}
+
 export function setTitlebarExcludedApps(apps: string[]): void {
   if (!isTauri()) return;
   void invoke("set_titlebar_excluded_apps", { apps }).catch(() => {});
+}
+
+export function isPrimaryTopbarWindow(): boolean {
+  if (!isTauri()) return true;
+  try {
+    return getCurrentWebviewWindow().label === "topbar";
+  } catch {
+    return true;
+  }
+}
+
+
+export interface MoodboardLinkPreview {
+  url: string;
+  title: string;
+  site_name: string;
+  image: string | null;
+  favicon: string | null;
+  is_youtube: boolean;
+}
+
+export async function fetchMoodboardLinkPreview(url: string): Promise<MoodboardLinkPreview | null> {
+  try {
+    return await invoke<MoodboardLinkPreview>("fetch_moodboard_link_preview", { url });
+  } catch {
+    return null;
+  }
+}
+
+
+export async function fetchMoodboardImageDataUrl(url: string): Promise<string | null> {
+  try {
+    return await invoke<string>("fetch_moodboard_image_data_url", { url });
+  } catch {
+    return null;
+  }
+}
+
+export async function getKeepAwake(): Promise<boolean> {
+  if (!isTauri()) return false;
+  try {
+    return await invoke<boolean>("get_keep_awake");
+  } catch {
+    return false;
+  }
+}
+
+export async function setKeepAwake(enabled: boolean): Promise<boolean> {
+  if (!isTauri()) return enabled;
+  try {
+    return await invoke<boolean>("set_keep_awake", { enabled });
+  } catch {
+    return false;
+  }
+}
+
+
+export function setDockFollowCursor(enabled: boolean): void {
+  if (!isTauri()) return;
+  void invoke("set_dock_follow_cursor", { enabled }).catch(() => {});
+}
+
+export async function exportPavilionBackup(dirPath: string): Promise<string> {
+  if (!isTauri()) return "";
+  const snapshot: Record<string, string> = {};
+  try {
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const key = window.localStorage.key(i);
+      if (key && (key.startsWith("pavilion.") || key.startsWith("kana."))) {
+        const val = window.localStorage.getItem(key);
+        if (val !== null) snapshot[key] = val;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const timestampLabel = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+  return invoke<string>("export_pavilion_backup", {
+    dirPath,
+    timestampLabel,
+    payloadJson: JSON.stringify(snapshot),
+  });
+}
+
+
+export interface StartMenuApp {
+  name: string;
+  path: string;
+  category: string;
+}
+
+export interface StartMenuRecentItem {
+  name: string;
+  path: string;
+  kind: "doc" | "media" | string;
+  modifiedSecs: number;
+}
+
+export interface StartMenuProfile {
+  username: string;
+  recent: StartMenuRecentItem[];
+}
+
+export function openStartMenuWindow(): void {
+  if (!isTauri()) return;
+  void invoke("open_start_menu_window").catch(() => {});
+}
+
+export function hideStartMenuWindow(): void {
+  if (!isTauri()) return;
+  void invoke("hide_start_menu_window").catch(() => {});
+}
+
+export async function getStartMenuApps(): Promise<StartMenuApp[]> {
+  if (!isTauri()) return [];
+  return invoke<StartMenuApp[]>("get_start_menu_apps").catch(() => []);
+}
+
+export async function getStartMenuProfile(): Promise<StartMenuProfile> {
+  if (!isTauri()) return { username: "User", recent: [] };
+  return invoke<StartMenuProfile>("get_start_menu_profile").catch(() => ({
+    username: "User",
+    recent: [],
+  }));
+}
+
+export async function getPathIcons(paths: string[]): Promise<Record<string, string | null>> {
+  if (!isTauri() || paths.length === 0) return {};
+  return invoke<Record<string, string | null>>("get_path_icons", { paths }).catch(() => ({}));
+}
+
+export interface DisplayInfo {
+  id: number;
+  name: string;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  scaleFactor: number;
+  isPrimary: boolean;
+}
+
+export async function getDisplays(): Promise<DisplayInfo[]> {
+  if (!isTauri()) {
+    return [
+      {
+        id: 1,
+        name: "Display 1",
+        width: window.screen.width,
+        height: window.screen.height,
+        x: 0,
+        y: 0,
+        scaleFactor: window.devicePixelRatio || 1,
+        isPrimary: true,
+      },
+    ];
+  }
+  return invoke<DisplayInfo[]>("get_displays").catch(() => []);
+}
+
+export function openUserFolder(kind: "documents" | "pictures" | "downloads" | "home"): void {
+  if (!isTauri()) return;
+  void invoke("open_user_folder", { kind }).catch(() => {});
+}
+
+export function triggerPowerAction(action: "lock" | "sleep" | "restart" | "shutdown"): void {
+  if (!isTauri()) return;
+  void invoke("power_action", { action }).catch(() => {});
+}
+
+export function setWinKeyHookEnabled(enabled: boolean): void {
+  if (!isTauri()) return;
+  void invoke("set_win_key_hook_enabled", { enabled }).catch(() => {});
 }

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Palette, RotateCcw, Sliders, Cpu, Power, Keyboard, Search, X } from "lucide-react";
+import { Palette, RotateCcw, Sliders, Cpu, Power, Keyboard, Monitor, RefreshCw, Search, X } from "lucide-react";
 import { PAVILION_LANGUAGES, getTranslations } from "../../i18n/translations";
 import {
   DEFAULT_PAVILION_PREFS,
@@ -13,24 +13,31 @@ import {
   setAutohideDock,
   setAutostart,
   setDockShowDelayMs,
+  setDockFollowCursor,
+  setWinKeyHookEnabled,
+  exportPavilionBackup,
   setGenieDurationMs,
   setGenieEnabled,
   setTaskbarHidden,
   setAutohideTopbarTabbed,
   setMergeTitlebarEnabled,
   getAppVersion,
+  getDisplays,
   getWindowsAccentColor,
   openExternalUrl,
   setSpotlightHotkey,
+  setCustomTitlebarTuckConfig,
   setTitlebarExcludedApps,
-  trimMemoryNow,
+  cleanSystemRam,
+  formatBytes,
   usePavilionPrefs,
+  type DisplayInfo,
   type PavilionTheme,
   type SpotlightHotkeyCombo,
   type TopbarScale,
 } from "../../hooks/useSystem";
 
-type TabId = "general" | "appearance" | "shortcuts" | "system";
+type TabId = "general" | "appearance" | "display" | "shortcuts" | "system";
 
 const THEME_PRESETS: Array<{ id: string; label: string; theme: PavilionTheme; accent: string; opacity: number }> = [
   { id: "frost", label: "Frost Glass", theme: "glass", accent: "#60a5fa", opacity: 84 },
@@ -48,18 +55,38 @@ export function SettingsWindow() {
   const [autostart, setAutostartState] = useState(false);
   const [taskbarHidden, setTaskbarHiddenState] = useState(true);
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
+  const [folderBackupBusy, setFolderBackupBusy] = useState(false);
+  const [folderBackupMsg, setFolderBackupMsg] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [ramTrimmed, setRamTrimmed] = useState(false);
+  const [ramCleaning, setRamCleaning] = useState(false);
+  const [ramCleanMsg, setRamCleanMsg] = useState<string | null>(null);
   const [exclInput, setExclInput] = useState("");
+  const [tuckInput, setTuckInput] = useState("");
+  const [displays, setDisplays] = useState<DisplayInfo[]>([]);
+  const [displaysLoading, setDisplaysLoading] = useState(false);
+
+  const refreshDisplays = () => {
+    setDisplaysLoading(true);
+    void getDisplays()
+      .then((list) => {
+        setDisplays(list);
+      })
+      .catch(() => {})
+      .finally(() => {
+        setDisplaysLoading(false);
+      });
+  };
 
   useEffect(() => {
     void getAutohideDock().then(setAutohide);
     void getAppVersion().then(setAppVersion);
     void getAutostart().then(setAutostartState);
     void getTaskbarHidden().then(setTaskbarHiddenState);
+    refreshDisplays();
     setGenieEnabled(prefs.genieEnabled);
     setGenieDurationMs(prefs.genieDurationMs);
     setDockShowDelayMs(prefs.dockShowDelayMs);
+    setDockFollowCursor(prefs.dockFollowCursor);
   }, []);
 
   const toggleAutohide = () => {
@@ -139,6 +166,23 @@ export function SettingsWindow() {
     setTitlebarExcludedApps(next);
   };
 
+  const addTuckApp = () => {
+    const cleaned = tuckInput.trim().toLowerCase().replace(/\.exe$/i, "");
+    if (!cleaned) return;
+    if (!prefs.customTitlebarTuckApps.some((x) => x.toLowerCase() === cleaned)) {
+      const next = [...prefs.customTitlebarTuckApps, cleaned];
+      updatePrefs({ customTitlebarTuckApps: next });
+      setCustomTitlebarTuckConfig(prefs.customTitlebarTuckEnabled, next, prefs.customTitlebarTuckHeight);
+    }
+    setTuckInput("");
+  };
+
+  const removeTuckApp = (appName: string) => {
+    const next = prefs.customTitlebarTuckApps.filter((x) => x !== appName);
+    updatePrefs({ customTitlebarTuckApps: next });
+    setCustomTitlebarTuckConfig(prefs.customTitlebarTuckEnabled, next, prefs.customTitlebarTuckHeight);
+  };
+
   const resetCurrentTab = () => {
     const d = DEFAULT_PAVILION_PREFS;
     if (tab === "general") {
@@ -158,47 +202,87 @@ export function SettingsWindow() {
       updatePrefs({ spotlightHotkey: d.spotlightHotkey });
       setSpotlightHotkey(d.spotlightHotkey);
     } else {
-      updatePrefs({ genieDurationMs: d.genieDurationMs, dockShowDelayMs: d.dockShowDelayMs, titlebarExcludedApps: d.titlebarExcludedApps });
+      updatePrefs({ genieDurationMs: d.genieDurationMs, dockShowDelayMs: d.dockShowDelayMs, titlebarExcludedApps: d.titlebarExcludedApps, customTitlebarTuckEnabled: d.customTitlebarTuckEnabled, customTitlebarTuckApps: d.customTitlebarTuckApps, customTitlebarTuckHeight: d.customTitlebarTuckHeight });
       setGenieDurationMs(d.genieDurationMs);
       setDockShowDelayMs(d.dockShowDelayMs);
+    setDockFollowCursor(d.dockFollowCursor);
+      setDockFollowCursor(d.dockFollowCursor);
       setTitlebarExcludedApps(d.titlebarExcludedApps);
+    setCustomTitlebarTuckConfig(d.customTitlebarTuckEnabled, d.customTitlebarTuckApps, d.customTitlebarTuckHeight);
+      setCustomTitlebarTuckConfig(d.customTitlebarTuckEnabled, d.customTitlebarTuckApps, d.customTitlebarTuckHeight);
     }
   };
 
   const diagRes = `${window.screen.width}x${window.screen.height}`;
   const diagDpr = (window.devicePixelRatio || 1).toFixed(1).replace(/\.0$/, "");
 
+  const resetAllSettings = () => {
+    const d = DEFAULT_PAVILION_PREFS;
+    resetPrefs();
+    setMergeTitlebarEnabled(d.mergeTitlebar);
+    setAutohideTopbarTabbed(d.autohideTopbarTabbed);
+    setSpotlightHotkey(d.spotlightHotkey);
+    setTitlebarExcludedApps(d.titlebarExcludedApps);
+    setGenieEnabled(d.genieEnabled);
+    setGenieDurationMs(d.genieDurationMs);
+    setDockShowDelayMs(d.dockShowDelayMs);
+    if (!autohide) toggleAutohide();
+  };
+
+  const activeTabLabel =
+    tab === "general"
+      ? t.tabGeneral
+      : tab === "appearance"
+        ? t.tabAppearance
+        : tab === "display"
+          ? t.tabDisplay
+          : tab === "shortcuts"
+          ? t.tabShortcuts
+          : t.tabSystem;
+
+  const activeTabSubtitle =
+    tab === "general"
+      ? `${t.languageLabel}, ${t.dockSizeLabel.toLowerCase()}, & ${t.autostartLabel.toLowerCase()}`
+      : tab === "appearance"
+        ? `${t.themeLabel}, ${t.blurLabel.toLowerCase()}, ${t.accentLabel.toLowerCase()}, & widgets`
+        : tab === "display"
+          ? t.displaySubtitle
+          : tab === "shortcuts"
+          ? t.spotlightHotkeyDesc
+          : `${t.diagnosticsLabel}, ${t.backupLabel.toLowerCase()}, & shell`;
+
+  const currentLangLabel =
+    PAVILION_LANGUAGES.find((l) => l.id === prefs.language)?.label ?? prefs.language;
+
+  const themeLabelVal =
+    prefs.theme === "dark" ? t.themeDark : prefs.theme === "light" ? t.themeLight : t.themeGlass;
+
+  const dockSizeLabelVal =
+    prefs.dockSize === "compact"
+      ? t.scaleCompact
+      : prefs.dockSize === "large"
+        ? t.scaleLarge
+        : t.scaleNormal;
+
+  const hotkeyLabelVal =
+    prefs.spotlightHotkey === "alt+space"
+      ? "Alt + Space"
+      : prefs.spotlightHotkey === "ctrl+space"
+        ? "Ctrl + Space"
+        : prefs.spotlightHotkey === "ctrl+alt+space"
+          ? "Ctrl + Alt + Space"
+          : t.off;
+
   return (
     <div className="settings-app">
-      <aside className="settings-app__sidebar">
-        <div className="settings-app__brand">
-          <div className="settings-app__title">{t.settingsHeading}</div>
-          <div className="settings-app__ver">Desktop Shell v{appVersion}</div>
-        </div>
-
-        <div className="settings-app__search">
-          <Search size={13} />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder={t.searchSettingsPlaceholder}
-            aria-label={t.searchSettingsPlaceholder}
-          />
-          {searchQuery && (
-            <button type="button" className="settings-app__search-clear" onClick={() => setSearchQuery("")} aria-label="Clear">
-              <X size={12} />
-            </button>
-          )}
-        </div>
-
+      <aside className="settings-app__rail">
         <nav className="settings-app__nav" aria-label={t.settingsHeading}>
           <button
             type="button"
             className={`settings-app__nav-btn${tab === "general" ? " is-active" : ""}`}
             onClick={() => { setSearchQuery(""); setTab("general"); }}
           >
-            <Sliders size={15} />
+            <Sliders size={17} />
             <span>{t.tabGeneral}</span>
           </button>
           <button
@@ -206,15 +290,23 @@ export function SettingsWindow() {
             className={`settings-app__nav-btn${tab === "appearance" ? " is-active" : ""}`}
             onClick={() => { setSearchQuery(""); setTab("appearance"); }}
           >
-            <Palette size={15} />
+            <Palette size={17} />
             <span>{t.tabAppearance}</span>
+          </button>
+          <button
+            type="button"
+            className={`settings-app__nav-btn${tab === "display" ? " is-active" : ""}`}
+            onClick={() => { setSearchQuery(""); setTab("display"); refreshDisplays(); }}
+          >
+            <Monitor size={17} />
+            <span>{t.tabDisplay}</span>
           </button>
           <button
             type="button"
             className={`settings-app__nav-btn${tab === "shortcuts" ? " is-active" : ""}`}
             onClick={() => { setSearchQuery(""); setTab("shortcuts"); }}
           >
-            <Keyboard size={15} />
+            <Keyboard size={17} />
             <span>{t.tabShortcuts}</span>
           </button>
           <button
@@ -222,54 +314,64 @@ export function SettingsWindow() {
             className={`settings-app__nav-btn${tab === "system" ? " is-active" : ""}`}
             onClick={() => { setSearchQuery(""); setTab("system"); }}
           >
-            <Cpu size={15} />
+            <Cpu size={17} />
             <span>{t.tabSystem}</span>
           </button>
         </nav>
 
-        <div className="settings-app__side-footer">
+        <div className="settings-app__rail-footer">
           <button
             type="button"
-            className="settings-app__side-action"
-            onClick={() => {
-              const d = DEFAULT_PAVILION_PREFS;
-              resetPrefs();
-              setMergeTitlebarEnabled(d.mergeTitlebar);
-              setAutohideTopbarTabbed(d.autohideTopbarTabbed);
-              setSpotlightHotkey(d.spotlightHotkey);
-              setTitlebarExcludedApps(d.titlebarExcludedApps);
-              setGenieEnabled(d.genieEnabled);
-              setGenieDurationMs(d.genieDurationMs);
-              setDockShowDelayMs(d.dockShowDelayMs);
-              if (!autohide) toggleAutohide();
-            }}
+            className="settings-app__rail-icon"
+            onClick={restartPavilion}
+            title={t.restartBtn}
+            aria-label={t.restartBtn}
           >
-            <RotateCcw size={13} />
-            <span>{t.resetDefault}</span>
+            <RotateCcw size={16} />
           </button>
           <button
             type="button"
-            className="settings-app__side-action is-danger"
+            className="settings-app__rail-icon is-danger"
             onClick={quitPavilion}
+            title={t.quitPavilionBtn}
+            aria-label={t.quitPavilionBtn}
           >
-            <Power size={13} />
-            <span>{t.quitPavilionBtn}</span>
+            <Power size={16} />
           </button>
         </div>
       </aside>
 
-      <main className="settings-app__main">
-        <header className="settings-app__header">
-          <h1 className="settings-app__heading">
-            {q ? t.searchSettingsPlaceholder.replace("...", "") : tab === "general" ? t.tabGeneral : tab === "appearance" ? t.tabAppearance : tab === "shortcuts" ? t.tabShortcuts : t.tabSystem}
-          </h1>
-          {!q && (
-            <button type="button" className="settings-tab-reset" onClick={resetCurrentTab} title={t.resetTabBtn}>
-              <RotateCcw size={12} />
-              <span>{t.resetTabBtn}</span>
-            </button>
-          )}
+      <main className="settings-app__center">
+        <header className="settings-app__topbar">
+          <div className="settings-app__breadcrumb">
+            <span>{t.settingsHeading}</span>
+            <span className="settings-app__crumb-sep">/</span>
+            <span className="settings-app__crumb-cur">{q ? t.searchSettingsPlaceholder.replace("...", "") : activeTabLabel}</span>
+          </div>
+          <div className="settings-app__search">
+            <Search size={14} />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={t.searchSettingsPlaceholder}
+              aria-label={t.searchSettingsPlaceholder}
+            />
+            {searchQuery && (
+              <button type="button" className="settings-app__search-clear" onClick={() => setSearchQuery("")} aria-label="Clear">
+                <X size={12} />
+              </button>
+            )}
+          </div>
         </header>
+
+        <div className="settings-app__scroll">
+          <div className="settings-app__page-head">
+            <h1 className="settings-app__heading">
+              {q ? t.searchSettingsPlaceholder.replace("...", "") : activeTabLabel}
+            </h1>
+            {!q && <p className="settings-app__subtitle">{activeTabSubtitle}</p>}
+          </div>
 
         {q && (
           <div className="settings-search-results">
@@ -296,6 +398,7 @@ export function SettingsWindow() {
 
         {!q && tab === "general" && (
           <div className="topbar-settings__list">
+            <div className="settings-section-label">{t.languageLabel}</div>
             <div className="topbar-settings__row">
               <div className="topbar-settings__info">
                 <span className="topbar-settings__label">{t.languageLabel}</span>
@@ -328,6 +431,7 @@ export function SettingsWindow() {
               </div>
             </div>
 
+            <div className="settings-section-label">{t.sectionDock}</div>
             <label className="topbar-settings__row">
               <div className="topbar-settings__info">
                 <span className="topbar-settings__label">{t.autoHideDock}</span>
@@ -389,6 +493,43 @@ export function SettingsWindow() {
 
             <label className="topbar-settings__row">
               <div className="topbar-settings__info">
+                <span className="topbar-settings__label">{t.dockFollowCursor}</span>
+                <span className="topbar-settings__desc">{t.dockFollowCursorDesc}</span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={prefs.dockFollowCursor}
+                className={`topbar-settings__switch${prefs.dockFollowCursor ? " is-on" : ""}`}
+                onClick={() => updatePrefs({ dockFollowCursor: !prefs.dockFollowCursor })}
+              >
+                <span className="topbar-settings__thumb" />
+              </button>
+            </label>
+
+            <label className="topbar-settings__row">
+              <div className="topbar-settings__info">
+                <span className="topbar-settings__label">{t.winKeyHookLabel}</span>
+                <span className="topbar-settings__desc">{t.winKeyHookHint}</span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={prefs.interceptWinKey}
+                className={`topbar-settings__switch${prefs.interceptWinKey ? " is-on" : ""}`}
+                onClick={() => {
+                  const next = !prefs.interceptWinKey;
+                  updatePrefs({ interceptWinKey: next });
+                  setWinKeyHookEnabled(next);
+                }}
+              >
+                <span className="topbar-settings__thumb" />
+              </button>
+            </label>
+
+            <div className="settings-section-label">{t.sectionMotionStartup}</div>
+            <label className="topbar-settings__row">
+              <div className="topbar-settings__info">
                 <span className="topbar-settings__label">{t.genieLabel}</span>
                 <span className="topbar-settings__desc">{t.genieDesc}</span>
               </div>
@@ -423,38 +564,7 @@ export function SettingsWindow() {
 
         {!q && tab === "appearance" && (
           <div className="topbar-settings__list">
-            <div className="settings-live-preview" aria-label={t.livePreviewLabel}>
-              <div
-                className="settings-live-preview__bar"
-                style={{
-                  background: prefs.theme === "light" ? `rgba(246,246,248,${prefs.opacity/100})` : prefs.theme === "glass" ? `rgba(16,18,24,${Math.min(0.84,(prefs.opacity/100)*0.82)})` : `rgba(0,0,0,${prefs.opacity/100})`,
-                  color: prefs.theme === "light" ? "#141418" : "#ffffff",
-                  backdropFilter: `blur(${prefs.blurPx}px)`,
-                }}
-              >
-                <span className="settings-live-preview__left">
-                  <span className="settings-live-preview__dot" style={{ background: prefs.accent }} />
-                  {prefs.showActiveApp && <span>Finder</span>}
-                </span>
-                <span className="settings-live-preview__right">
-                  {prefs.showKanaPop && <span>あ</span>}
-                  <span>{prefs.clock24h ? "14:05" : "2:05 PM"}{prefs.clockSeconds ? ":09" : ""}</span>
-                </span>
-              </div>
-              <div
-                className="settings-live-preview__dock"
-                style={{
-                  borderRadius: prefs.dockStyle === "pill" ? 999 : prefs.dockStyle === "minimal" ? 5 : 9,
-                  background: prefs.theme === "light" ? `rgba(244,244,248,${prefs.opacity/100})` : `rgba(16,18,24,${Math.min(0.92,prefs.opacity/100)})`,
-                  backdropFilter: `blur(${prefs.blurPx}px)`,
-                }}
-              >
-                <span style={{ background: prefs.accent }} />
-                <span style={{ background: "#60a5fa" }} />
-                <span style={{ background: "#fbbf24" }} />
-                <span style={{ background: "#f472b6" }} />
-              </div>
-            </div>
+            <div className="settings-section-label">{t.sectionThemeGlass}</div>
             <div className="topbar-settings__row topbar-settings__row--col">
               <div className="topbar-settings__info">
                 <span className="topbar-settings__label">{t.themePresetsLabel}</span>
@@ -823,6 +933,111 @@ export function SettingsWindow() {
           </div>
         )}
 
+        {!q && tab === "display" && (
+          <div className="topbar-settings__list">
+            {displays.length > 0 && (() => {
+              const minX = Math.min(...displays.map((d) => d.x));
+              const minY = Math.min(...displays.map((d) => d.y));
+              const maxX = Math.max(...displays.map((d) => d.x + d.width));
+              const maxY = Math.max(...displays.map((d) => d.y + d.height));
+              const totalW = Math.max(1, maxX - minX);
+              const totalH = Math.max(1, maxY - minY);
+              return (
+                <div className="settings-displays-map" aria-label={t.tabDisplay}>
+                  {displays.map((d) => {
+                    const left = ((d.x - minX) / totalW) * 100;
+                    const top = ((d.y - minY) / totalH) * 100;
+                    const width = (d.width / totalW) * 100;
+                    const height = (d.height / totalH) * 100;
+                    return (
+                      <div
+                        key={`${d.id}-${d.x}-${d.y}`}
+                        className={`settings-display-box${d.isPrimary ? " is-primary" : ""}`}
+                        style={{
+                          left: `calc(${left}% + 4px)`,
+                          top: `calc(${top}% + 4px)`,
+                          width: `calc(${width}% - 8px)`,
+                          height: `calc(${height}% - 8px)`,
+                        }}
+                      >
+                        <span className="settings-display-box__id">{d.id}</span>
+                        <span className="settings-display-box__res">{d.width}{"×"}{d.height}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
+
+            <div className="topbar-settings__row">
+              <div className="topbar-settings__info">
+                <span className="topbar-settings__label">{t.tabDisplay} ({displays.length})</span>
+                <span className="topbar-settings__desc">{t.displaySubtitle}</span>
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button type="button" className="topbar-settings__btn" onClick={refreshDisplays} disabled={displaysLoading}>
+                  <RefreshCw size={13} style={{ marginRight: 6, verticalAlign: "-2px" }} />
+                  {t.displayRefreshBtn}
+                </button>
+                <button type="button" className="topbar-settings__btn" onClick={() => openExternalUrl("ms-settings:display")}>
+                  {t.displayOpenWinSettings}
+                </button>
+              </div>
+            </div>
+
+            {displays.length === 0 ? (
+              <div className="topbar-settings__row">
+                <span className="topbar-settings__desc">{t.displayNoneFound}</span>
+              </div>
+            ) : (
+              displays.map((d) => {
+                const logW = Math.round(d.width / (d.scaleFactor || 1));
+                const logH = Math.round(d.height / (d.scaleFactor || 1));
+                const pct = Math.round((d.scaleFactor || 1) * 100);
+                return (
+                  <div key={`card-${d.id}-${d.x}-${d.y}`} className="settings-display-card">
+                    <div className="settings-display-card__head">
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <Monitor size={16} />
+                        <span className="settings-display-card__name">{d.name}</span>
+                      </div>
+                      <span className={`settings-display-badge${d.isPrimary ? " is-primary" : ""}`}>
+                        {d.isPrimary ? t.displayPrimaryBadge : t.displaySecondaryBadge}
+                      </span>
+                    </div>
+                    <div className="settings-display-card__grid">
+                      <div><span>{t.displayResolutionLabel}</span><strong>{d.width} {"×"} {d.height}</strong></div>
+                      <div><span>{t.displayLogicalLabel}</span><strong>{logW} {"×"} {logH}</strong></div>
+                      <div><span>{t.displayScaleLabel}</span><strong>{pct}%</strong></div>
+                      <div><span>{t.displayPositionLabel}</span><strong>{d.x}, {d.y}</strong></div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+
+            <label className="topbar-settings__row">
+              <div className="topbar-settings__info">
+                <span className="topbar-settings__label">{t.dockFollowCursor}</span>
+                <span className="topbar-settings__desc">{t.dockFollowCursorDesc}</span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={prefs.dockFollowCursor}
+                className={`topbar-settings__switch${prefs.dockFollowCursor ? " is-on" : ""}`}
+                onClick={() => {
+                  const next = !prefs.dockFollowCursor;
+                  updatePrefs({ dockFollowCursor: next });
+                  setDockFollowCursor(next);
+                }}
+              >
+                <span className="topbar-settings__thumb" />
+              </button>
+            </label>
+          </div>
+        )}
+
         {!q && tab === "system" && (
           <div className="topbar-settings__list">
             <div className="topbar-settings__row">
@@ -858,12 +1073,102 @@ export function SettingsWindow() {
               <button
                 type="button"
                 className="topbar-settings__btn"
-                onClick={() => { trimMemoryNow(); setRamTrimmed(true); window.setTimeout(() => setRamTrimmed(false), 1800); }}
+                disabled={ramCleaning}
+                onClick={async () => {
+                  if (ramCleaning) return;
+                  setRamCleaning(true);
+                  setRamCleanMsg(null);
+                  const res = await cleanSystemRam();
+                  setRamCleaning(false);
+                  if (res && res.freed_bytes > 0) {
+                    setRamCleanMsg(`${t.ramFreed} ${formatBytes(res.freed_bytes)}`);
+                  } else {
+                    setRamCleanMsg(t.trimRamDone);
+                  }
+                  window.setTimeout(() => setRamCleanMsg(null), 3200);
+                }}
               >
-                {ramTrimmed ? t.trimRamDone : t.trimRamBtn}
+                {ramCleaning ? t.cleaningRam : (ramCleanMsg ?? t.cleanRamBtn)}
               </button>
             </div>
 
+            <label className="topbar-settings__row">
+              <div className="topbar-settings__info">
+                <span className="topbar-settings__label">{t.hideCustomTitlebarLabel}</span>
+                <span className="topbar-settings__desc">{t.hideCustomTitlebarDesc}</span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={prefs.customTitlebarTuckEnabled}
+                className={`topbar-settings__switch${prefs.customTitlebarTuckEnabled ? " is-on" : ""}`}
+                onClick={() => {
+                  const next = !prefs.customTitlebarTuckEnabled;
+                  updatePrefs({ customTitlebarTuckEnabled: next });
+                  setCustomTitlebarTuckConfig(next, prefs.customTitlebarTuckApps, prefs.customTitlebarTuckHeight);
+                }}
+              >
+                <span className="topbar-settings__thumb" />
+              </button>
+            </label>
+
+            {prefs.customTitlebarTuckEnabled && (
+              <>
+                <div className="topbar-settings__row">
+                  <div className="topbar-settings__info">
+                    <span className="topbar-settings__label">{t.customTitlebarOffsetLabel}</span>
+                    <span className="topbar-settings__desc">{t.customTitlebarOffsetDesc}</span>
+                  </div>
+                  <div className="topbar-settings__slider-wrap">
+                    <input
+                      type="range"
+                      min={24}
+                      max={60}
+                      step={1}
+                      value={prefs.customTitlebarTuckHeight}
+                      onChange={(e) => {
+                        const next = Number(e.target.value);
+                        updatePrefs({ customTitlebarTuckHeight: next });
+                        setCustomTitlebarTuckConfig(prefs.customTitlebarTuckEnabled, prefs.customTitlebarTuckApps, next);
+                      }}
+                    />
+                    <span className="topbar-settings__val">{prefs.customTitlebarTuckHeight}px</span>
+                  </div>
+                </div>
+
+                <div className="topbar-settings__row topbar-settings__row--col">
+                  <div className="topbar-settings__info">
+                    <span className="topbar-settings__label">{t.customTitlebarAppsLabel}</span>
+                    <span className="topbar-settings__desc">{t.customTitlebarAppsDesc}</span>
+                  </div>
+                  <div className="settings-excl-row">
+                    <input
+                      type="text"
+                      className="settings-excl-input"
+                      value={tuckInput}
+                      onChange={(e) => setTuckInput(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === "Enter") addTuckApp(); }}
+                      placeholder={t.customTitlebarAppsPlaceholder}
+                    />
+                    <button type="button" className="topbar-settings__btn" onClick={addTuckApp}>{t.addBtn}</button>
+                  </div>
+                  <div className="settings-excl-chips">
+                    {prefs.customTitlebarTuckApps.length === 0 ? (
+                      <span className="topbar-settings__desc">{t.noCustomTitlebarApps}</span>
+                    ) : (
+                      prefs.customTitlebarTuckApps.map((appName) => (
+                        <span key={appName} className="settings-excl-chip">
+                          <span>{appName}</span>
+                          <button type="button" onClick={() => removeTuckApp(appName)} aria-label={`Remove ${appName}`}>
+                            <X size={11} />
+                          </button>
+                        </span>
+                      ))
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
             <div className="topbar-settings__row topbar-settings__row--col">
               <div className="topbar-settings__info">
                 <span className="topbar-settings__label">{t.titlebarExclusionsLabel}</span>
@@ -983,6 +1288,61 @@ export function SettingsWindow() {
 
             <div className="topbar-settings__row topbar-settings__row--col">
               <div className="topbar-settings__slider-head">
+                <span className="topbar-settings__label">{t.backupSection}</span>
+                <span className="topbar-settings__desc">
+                  {folderBackupMsg ?? `${t.backupLastAt}: ${prefs.lastBackupAt > 0 ? new Date(prefs.lastBackupAt).toLocaleString() : t.backupNever}`}
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: 8, width: "100%", alignItems: "center" }}>
+                <input
+                  type="text"
+                  className="topbar-settings__input"
+                  style={{ flex: 1, minWidth: 0 }}
+                  value={prefs.backupDir}
+                  placeholder={t.backupFolderPlaceholder}
+                  onChange={(e) => updatePrefs({ backupDir: e.target.value })}
+                />
+                <button
+                  type="button"
+                  className="topbar-settings__btn"
+                  disabled={folderBackupBusy}
+                  onClick={async () => {
+                    if (folderBackupBusy) return;
+                    setFolderBackupBusy(true);
+                    setFolderBackupMsg(null);
+                    try {
+                      const saved = await exportPavilionBackup(prefs.backupDir);
+                      updatePrefs({ lastBackupAt: Date.now() });
+                      setFolderBackupMsg(saved ? `${t.backupFolderSaved}: ${saved}` : t.backupFolderSaved);
+                    } catch (err) {
+                      setFolderBackupMsg(String(err));
+                    } finally {
+                      setFolderBackupBusy(false);
+                    }
+                  }}
+                >
+                  {folderBackupBusy ? t.backupRunning : t.backupNow}
+                </button>
+              </div>
+              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", marginTop: 6, gap: 12 }}>
+                <div className="topbar-settings__info">
+                  <span className="topbar-settings__label" style={{ fontSize: 12.5 }}>{t.backupAutoDaily}</span>
+                  <span className="topbar-settings__desc">{t.backupAutoDailyDesc}</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={prefs.autoBackupDaily}
+                  className={`topbar-settings__switch${prefs.autoBackupDaily ? " is-on" : ""}`}
+                  onClick={() => updatePrefs({ autoBackupDaily: !prefs.autoBackupDaily })}
+                >
+                  <span className="topbar-settings__thumb" />
+                </button>
+              </label>
+            </div>
+
+            <div className="topbar-settings__row topbar-settings__row--col">
+              <div className="topbar-settings__slider-head">
                 <span className="topbar-settings__label">{t.backupLabel}</span>
                 <span className="topbar-settings__desc">{backupNotice ?? t.backupFormat}</span>
               </div>
@@ -1000,7 +1360,7 @@ export function SettingsWindow() {
                     a.download = "pavilion-settings.json";
                     a.click();
                     URL.revokeObjectURL(url);
-                    setBackupNotice(t.backupSaved);
+                    setBackupNotice(t.backupFolderSaved);
                     window.setTimeout(() => setBackupNotice(null), 2000);
                   }}
                 >
@@ -1051,7 +1411,119 @@ export function SettingsWindow() {
             </div>
           </div>
         )}
+        </div>
       </main>
+
+      <aside className="settings-app__inspector">
+        <div className="settings-inspector__head">
+          <div className="settings-inspector__title">{t.livePreviewLabel}</div>
+          <div className="settings-inspector__sub">v{appVersion} &middot; Updates live</div>
+        </div>
+
+        <div className="settings-live-preview" aria-label={t.livePreviewLabel}>
+          <div
+            className="settings-live-preview__bar"
+            style={{
+              background:
+                prefs.theme === "light"
+                  ? `rgba(246,246,248,${prefs.opacity / 100})`
+                  : prefs.theme === "glass"
+                    ? `rgba(16,18,24,${Math.min(0.84, (prefs.opacity / 100) * 0.82)})`
+                    : `rgba(0,0,0,${prefs.opacity / 100})`,
+              color: prefs.theme === "light" ? "#141418" : "#ffffff",
+              backdropFilter: `blur(${prefs.blurPx}px)`,
+            }}
+          >
+            <span className="settings-live-preview__left">
+              <span className="settings-live-preview__dot" style={{ background: prefs.accent }} />
+              {prefs.showActiveApp && <span>Finder</span>}
+            </span>
+            <span className="settings-live-preview__right">
+              {prefs.showKanaPop && <span>{"\u3042"}</span>}
+              <span>
+                {prefs.clock24h ? "14:05" : "2:05 PM"}
+                {prefs.clockSeconds ? ":09" : ""}
+              </span>
+            </span>
+          </div>
+          <div className="settings-live-preview__win" />
+          <div
+            className="settings-live-preview__dock"
+            style={{
+              borderRadius: prefs.dockStyle === "pill" ? 999 : prefs.dockStyle === "minimal" ? 5 : 9,
+              background:
+                prefs.theme === "light"
+                  ? `rgba(244,244,248,${prefs.opacity / 100})`
+                  : `rgba(16,18,24,${Math.min(0.92, prefs.opacity / 100)})`,
+              backdropFilter: `blur(${prefs.blurPx}px)`,
+              transform:
+                prefs.dockSize === "large"
+                  ? "scale(1.1)"
+                  : prefs.dockSize === "compact"
+                    ? "scale(0.92)"
+                    : "scale(1)",
+            }}
+          >
+            <span style={{ background: prefs.accent }} />
+            <span style={{ background: "#60a5fa" }} />
+            <span style={{ background: "#fbbf24" }} />
+            <span style={{ background: "#f472b6" }} />
+          </div>
+        </div>
+
+        <div className="settings-inspector__kv">
+          <div className="settings-inspector__row">
+            <span>{t.languageLabel}</span>
+            <strong>{currentLangLabel}</strong>
+          </div>
+          <div className="settings-inspector__row">
+            <span>{t.themeLabel}</span>
+            <strong>{themeLabelVal}</strong>
+          </div>
+          <div className="settings-inspector__row">
+            <span>{t.accentLabel}</span>
+            <strong>{prefs.accent.toUpperCase()}</strong>
+          </div>
+          <div className="settings-inspector__row">
+            <span>{t.dockSizeLabel}</span>
+            <strong>{dockSizeLabelVal}</strong>
+          </div>
+          <div className="settings-inspector__row">
+            <span>{t.summaryAutoHide}</span>
+            <strong>{autohide ? t.on : t.off}</strong>
+          </div>
+          <div className="settings-inspector__row">
+            <span>{t.opacityLabel}</span>
+            <strong>{prefs.opacity}%</strong>
+          </div>
+          <div className="settings-inspector__row">
+            <span>{t.blurLabel}</span>
+            <strong>{prefs.blurPx}px</strong>
+          </div>
+          <div className="settings-inspector__row">
+            <span>{t.summarySpotlight}</span>
+            <strong>{hotkeyLabelVal}</strong>
+          </div>
+        </div>
+
+        <div className="settings-inspector__footer">
+          <div className="settings-inspector__btn-row">
+            <button type="button" className="settings-inspector__btn" onClick={resetCurrentTab}>
+              {t.resetTabBtn}
+            </button>
+            <button type="button" className="settings-inspector__btn" onClick={resetAllSettings}>
+              {t.resetDefault}
+            </button>
+          </div>
+          <button
+            type="button"
+            className="settings-inspector__btn is-danger"
+            onClick={quitPavilion}
+          >
+            {t.quitPavilionBtn}
+          </button>
+        </div>
+      </aside>
     </div>
   );
 }

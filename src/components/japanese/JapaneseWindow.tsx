@@ -1,11 +1,14 @@
-﻿import { useEffect, useMemo, useState } from "react";
-import { BookOpen, Flame, Grid3X3, Play, RotateCcw, Trophy } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { BarChart2, BookOpen, Flame, Play, RotateCcw, Trophy } from "lucide-react";
 import {
   DEFAULT_JP_PROGRESS,
   JP_PROGRESS_KEY,
   JP_SETTINGS_KEY,
   getCardsForTrack,
+  getDueReviewCount,
+  getLast14DaysActivity,
   getTrackMastery,
+  getWeakestCards,
   loadJpProgress,
   loadJpSettings,
   saveJpProgress,
@@ -51,6 +54,12 @@ export function JapaneseWindow() {
   const hiraM = getTrackMastery("hiragana", progress, cfg);
   const kataM = getTrackMastery("katakana", progress, cfg);
   const kanjiM = getTrackMastery("kanji", progress, cfg);
+  const dueCount = getDueReviewCount(cfg.track, progress, cfg);
+  const heatmapDays = getLast14DaysActivity(progress);
+  const weakestCards = getWeakestCards(progress, 8);
+  const mixedMastered = hiraM.mastered + kataM.mastered + kanjiM.mastered;
+  const mixedTotal = hiraM.total + kataM.total + kanjiM.total;
+
   const totalAnswered = progress.totalCorrect + progress.totalWrong;
   const accuracy = totalAnswered > 0 ? Math.round((progress.totalCorrect / totalAnswered) * 100) : 0;
 
@@ -61,271 +70,287 @@ export function JapaneseWindow() {
 
   const chartCards = useMemo(() => getCardsForTrack(chartTab, cfg), [chartTab, cfg]);
 
+  const stepCards = [
+    {
+      id: "hiragana" as JpTrack,
+      glyph: "\u3042",
+      title: jt.step1,
+      mastered: hiraM.mastered,
+      total: hiraM.total,
+    },
+    {
+      id: "katakana" as JpTrack,
+      glyph: "\u30A2",
+      title: jt.step2,
+      mastered: kataM.mastered,
+      total: kataM.total,
+    },
+    {
+      id: "kanji" as JpTrack,
+      glyph: "\u65E5",
+      title: jt.step3,
+      mastered: kanjiM.mastered,
+      total: kanjiM.total,
+    },
+    {
+      id: "mixed" as JpTrack,
+      glyph: "\u6DF7",
+      title: jt.step4,
+      mastered: mixedMastered,
+      total: mixedTotal,
+    },
+  ];
+
   return (
-    <div className="settings-app jp-app">
-      <aside className="settings-app__sidebar">
-        <div className="settings-app__brand">
-          <span className="jp-brand-badge">あ</span>
-          <div>
-            <div className="settings-app__title">Kana Pop</div>
-            <div className="settings-app__ver">
-              🔥 {progress.streak} · 🎯 {dailyDone}/{cfg.dailyGoal}
-            </div>
+    <div className="jp-desk">
+      {/* Top Header */}
+      <header className="jp-desk__header">
+        <div className="jp-desk__brand">
+          <span className="jp-desk__badge" aria-hidden="true">{"\u3042"}</span>
+          <div className="jp-desk__brand-text">
+            <h1 className="jp-desk__title">Kana Pop</h1>
+            <span className="jp-desk__subtitle">{jt.subtitle}</span>
           </div>
         </div>
 
-        <nav className="settings-app__nav">
+        <div className="jp-desk__header-right">
+          <div className="jp-desk__header-stats">
+            <span className="jp-desk__hstat">
+              <strong>{progress.streak}</strong> {jt.dayStreakUnit}
+            </span>
+            <span className="jp-desk__hstat">
+              <strong>{dailyDone}/{cfg.dailyGoal}</strong> {jt.todayUnit}
+            </span>
+          </div>
           <button
             type="button"
-            className={`settings-app__nav-item${tab === "learn" ? " is-active" : ""}`}
-            onClick={() => setTab("learn")}
-          >
-            <BookOpen size={14} />
-            <span>{jt.tabLearn}</span>
-          </button>
-          <button
-            type="button"
-            className={`settings-app__nav-item${tab === "chart" ? " is-active" : ""}`}
-            onClick={() => setTab("chart")}
-          >
-            <Grid3X3 size={14} />
-            <span>{jt.tabChart}</span>
-          </button>
-          <button
-            type="button"
-            className={`settings-app__nav-item${tab === "stats" ? " is-active" : ""}`}
-            onClick={() => setTab("stats")}
-          >
-            <Trophy size={14} />
-            <span>{jt.tabStats}</span>
-          </button>
-        </nav>
-
-        <div className="settings-app__side-footer">
-          <button
-            type="button"
-            className="jp-practice-btn"
+            className="jp-desk__cta"
             onClick={() => openJapaneseQuizWindow(true)}
           >
-            <Play size={13} />
+            <Play size={13} fill="currentColor" strokeWidth={2} />
             <span>{jt.practiceNow}</span>
           </button>
         </div>
-      </aside>
+      </header>
 
-      <main className="settings-app__main">
+      {/* Main Content */}
+      <main className="jp-desk__body">
         {tab === "learn" && (
-          <div className="topbar-settings__list">
-            <h2 className="settings-app__heading">{jt.appTitle}</h2>
+          <div className="jp-desk__split">
+            {/* Left Column: Learning Step */}
+            <aside className="jp-desk__steps-col">
+              <div className="jp-desk__col-head">
+                <h2 className="jp-desk__col-title">{jt.stepLabel}</h2>
+                <p className="jp-desk__col-desc">{jt.stepDesc}</p>
+              </div>
 
-            <div className="topbar-settings__row">
-              <div className="topbar-settings__text">
-                <span className="topbar-settings__label">{jt.enableQuiz}</span>
-                <span className="topbar-settings__desc">{jt.enableQuizDesc}</span>
+              <div className="jp-desk__steps-list">
+                {stepCards.map((st) => {
+                  const pct = st.total > 0 ? Math.min(100, Math.round((st.mastered / st.total) * 100)) : 0;
+                  return (
+                    <button
+                      key={st.id}
+                      type="button"
+                      className={`jp-desk__step${cfg.track === st.id ? " is-active" : ""}`}
+                      onClick={() => updateCfg({ track: st.id })}
+                    >
+                      <span className="jp-desk__step-glyph">{st.glyph}</span>
+                      <div className="jp-desk__step-info">
+                        <span className="jp-desk__step-title">{st.title}</span>
+                        <span className="jp-desk__step-sub">
+                          {jt.masteredLabel}: {st.mastered}/{st.total}
+                        </span>
+                        <div className="jp-desk__step-track">
+                          <div className="jp-desk__step-fill" style={{ width: `${pct}%` }} />
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={cfg.enabled}
-                className={`topbar-switch${cfg.enabled ? " is-on" : ""}`}
-                onClick={() => updateCfg({ enabled: !cfg.enabled })}
-              >
-                <span className="topbar-switch__thumb" />
-              </button>
-            </div>
+            </aside>
 
-            <div className="topbar-settings__row">
-              <div className="topbar-settings__text">
-                <span className="topbar-settings__label">{jt.intervalLabel}</span>
-                <span className="topbar-settings__desc">{jt.intervalDesc}</span>
+            {/* Right Column: Quiz Settings */}
+            <section className="jp-desk__settings-col">
+              <div className="jp-desk__row">
+                <div className="jp-desk__row-info">
+                  <span className="jp-desk__row-label">{jt.enableQuiz}</span>
+                  <span className="jp-desk__row-desc">{jt.enableQuizDesc}</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={cfg.enabled}
+                  className={`jp-desk__switch${cfg.enabled ? " is-on" : ""}`}
+                  onClick={() => updateCfg({ enabled: !cfg.enabled })}
+                >
+                  <span className="jp-desk__thumb" />
+                </button>
               </div>
-              <div className="topbar-seg">
-                {[1, 2, 5, 10, 15, 30].map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    className={`topbar-seg__btn${cfg.intervalMin === m ? " is-active" : ""}`}
-                    onClick={() => updateCfg({ intervalMin: m })}
-                  >
-                    {m}
-                  </button>
-                ))}
-              </div>
-            </div>
 
-            <div className="topbar-settings__row is-col">
-              <div className="topbar-settings__text">
-                <span className="topbar-settings__label">{jt.stepLabel}</span>
-                <span className="topbar-settings__desc">{jt.stepDesc}</span>
+              <div className="jp-desk__row">
+                <div className="jp-desk__row-info">
+                  <span className="jp-desk__row-label">{jt.intervalLabel}</span>
+                  <span className="jp-desk__row-desc">{jt.intervalDesc}</span>
+                </div>
+                <div className="jp-desk__pills">
+                  {[1, 2, 5, 10, 15, 30].map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      className={`jp-desk__pill${cfg.intervalMin === m ? " is-active" : ""}`}
+                      onClick={() => updateCfg({ intervalMin: m })}
+                    >
+                      {m}{jt.minUnit === "min" || jt.minUnit === "mnt" ? "m" : jt.minUnit}
+                    </button>
+                  ))}
+                </div>
               </div>
-              <div className="jp-steps-grid">
-                {(
-                  [
-                    { id: "hiragana" as JpTrack, label: jt.step1, sub: `${hiraM.mastered}/${hiraM.total}` },
-                    { id: "katakana" as JpTrack, label: jt.step2, sub: `${kataM.mastered}/${kataM.total}` },
-                    { id: "kanji" as JpTrack, label: jt.step3, sub: `${kanjiM.mastered}/${kanjiM.total}` },
-                    {
-                      id: "mixed" as JpTrack,
-                      label: jt.step4,
-                      sub: `${hiraM.mastered + kataM.mastered + kanjiM.mastered}/${hiraM.total + kataM.total + kanjiM.total}`,
-                    },
-                  ] as const
-                ).map((st) => (
-                  <button
-                    key={st.id}
-                    type="button"
-                    className={`jp-step-card${cfg.track === st.id ? " is-active" : ""}`}
-                    onClick={() => updateCfg({ track: st.id })}
-                  >
-                    <span className="jp-step-card__title">{st.label}</span>
-                    <span className="jp-step-card__sub">
-                      {jt.masteredLabel}: {st.sub}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
 
-            <div className="topbar-settings__row">
-              <div className="topbar-settings__text">
-                <span className="topbar-settings__label">{jt.includeDakuten}</span>
-                <span className="topbar-settings__desc">{jt.includeDakutenDesc}</span>
+              <div className="jp-desk__row">
+                <div className="jp-desk__row-info">
+                  <span className="jp-desk__row-label">{jt.includeDakuten}</span>
+                  <span className="jp-desk__row-desc">{jt.includeDakutenDesc}</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={cfg.includeDakuten}
+                  className={`jp-desk__switch${cfg.includeDakuten ? " is-on" : ""}`}
+                  onClick={() => updateCfg({ includeDakuten: !cfg.includeDakuten })}
+                >
+                  <span className="jp-desk__thumb" />
+                </button>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={cfg.includeDakuten}
-                className={`topbar-switch${cfg.includeDakuten ? " is-on" : ""}`}
-                onClick={() => updateCfg({ includeDakuten: !cfg.includeDakuten })}
-              >
-                <span className="topbar-switch__thumb" />
-              </button>
-            </div>
 
-            <div className="topbar-settings__row">
-              <div className="topbar-settings__text">
-                <span className="topbar-settings__label">{jt.includeYoon}</span>
-                <span className="topbar-settings__desc">{jt.includeYoonDesc}</span>
+              <div className="jp-desk__row">
+                <div className="jp-desk__row-info">
+                  <span className="jp-desk__row-label">{jt.includeYoon}</span>
+                  <span className="jp-desk__row-desc">{jt.includeYoonDesc}</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={cfg.includeYoon}
+                  className={`jp-desk__switch${cfg.includeYoon ? " is-on" : ""}`}
+                  onClick={() => updateCfg({ includeYoon: !cfg.includeYoon })}
+                >
+                  <span className="jp-desk__thumb" />
+                </button>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={cfg.includeYoon}
-                className={`topbar-switch${cfg.includeYoon ? " is-on" : ""}`}
-                onClick={() => updateCfg({ includeYoon: !cfg.includeYoon })}
-              >
-                <span className="topbar-switch__thumb" />
-              </button>
-            </div>
 
-            <div className="topbar-settings__row">
-              <div className="topbar-settings__text">
-                <span className="topbar-settings__label">{jt.dailyGoalLabel}</span>
-                <span className="topbar-settings__desc">{jt.dailyGoalDesc}</span>
+              <div className="jp-desk__row">
+                <div className="jp-desk__row-info">
+                  <span className="jp-desk__row-label">{jt.dailyGoalLabel}</span>
+                  <span className="jp-desk__row-desc">{jt.dailyGoalDesc}</span>
+                </div>
+                <div className="jp-desk__pills">
+                  {[10, 20, 30, 50].map((g) => (
+                    <button
+                      key={g}
+                      type="button"
+                      className={`jp-desk__pill${cfg.dailyGoal === g ? " is-active" : ""}`}
+                      onClick={() => updateCfg({ dailyGoal: g })}
+                    >
+                      {g}
+                    </button>
+                  ))}
+                </div>
               </div>
-              <div className="topbar-seg">
-                {[10, 20, 30, 50].map((g) => (
-                  <button
-                    key={g}
-                    type="button"
-                    className={`topbar-seg__btn${cfg.dailyGoal === g ? " is-active" : ""}`}
-                    onClick={() => updateCfg({ dailyGoal: g })}
-                  >
-                    {g}
-                  </button>
-                ))}
-              </div>
-            </div>
 
-            <div className="topbar-settings__row">
-              <div className="topbar-settings__text">
-                <span className="topbar-settings__label">{jt.modeLabel}</span>
-                <span className="topbar-settings__desc">{jt.modeDesc}</span>
+              <div className="jp-desk__row">
+                <div className="jp-desk__row-info">
+                  <span className="jp-desk__row-label">{jt.modeLabel}</span>
+                  <span className="jp-desk__row-desc">{jt.modeDesc}</span>
+                </div>
+                <div className="jp-desk__pills">
+                  {(
+                    [
+                      { id: "type" as JpInputMode, label: jt.modeType },
+                      { id: "choice" as JpInputMode, label: jt.modeChoice },
+                      { id: "mixed" as JpInputMode, label: jt.modeMixed },
+                    ] as const
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      className={`jp-desk__pill${cfg.inputMode === m.id ? " is-active" : ""}`}
+                      onClick={() => updateCfg({ inputMode: m.id })}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
               </div>
-              <div className="topbar-seg">
-                {(
-                  [
-                    { id: "type" as JpInputMode, label: jt.modeType },
-                    { id: "choice" as JpInputMode, label: jt.modeChoice },
-                    { id: "mixed" as JpInputMode, label: jt.modeMixed },
-                  ] as const
-                ).map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    className={`topbar-seg__btn${cfg.inputMode === m.id ? " is-active" : ""}`}
-                    onClick={() => updateCfg({ inputMode: m.id })}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-            </div>
 
-            <div className="topbar-settings__row">
-              <div className="topbar-settings__text">
-                <span className="topbar-settings__label">{jt.pauseFullscreen}</span>
-                <span className="topbar-settings__desc">{jt.pauseFullscreenDesc}</span>
+              <div className="jp-desk__row">
+                <div className="jp-desk__row-info">
+                  <span className="jp-desk__row-label">{jt.pauseFullscreen}</span>
+                  <span className="jp-desk__row-desc">{jt.pauseFullscreenDesc}</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={cfg.pauseFullscreen}
+                  className={`jp-desk__switch${cfg.pauseFullscreen ? " is-on" : ""}`}
+                  onClick={() => updateCfg({ pauseFullscreen: !cfg.pauseFullscreen })}
+                >
+                  <span className="jp-desk__thumb" />
+                </button>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={cfg.pauseFullscreen}
-                className={`topbar-switch${cfg.pauseFullscreen ? " is-on" : ""}`}
-                onClick={() => updateCfg({ pauseFullscreen: !cfg.pauseFullscreen })}
-              >
-                <span className="topbar-switch__thumb" />
-              </button>
-            </div>
 
-            <div className="topbar-settings__row">
-              <div className="topbar-settings__text">
-                <span className="topbar-settings__label">{jt.soundChime}</span>
-                <span className="topbar-settings__desc">{jt.soundChimeDesc}</span>
+              <div className="jp-desk__row">
+                <div className="jp-desk__row-info">
+                  <span className="jp-desk__row-label">{jt.soundChime}</span>
+                  <span className="jp-desk__row-desc">{jt.soundChimeDesc}</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={cfg.soundChime}
+                  className={`jp-desk__switch${cfg.soundChime ? " is-on" : ""}`}
+                  onClick={() => updateCfg({ soundChime: !cfg.soundChime })}
+                >
+                  <span className="jp-desk__thumb" />
+                </button>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={cfg.soundChime}
-                className={`topbar-switch${cfg.soundChime ? " is-on" : ""}`}
-                onClick={() => updateCfg({ soundChime: !cfg.soundChime })}
-              >
-                <span className="topbar-switch__thumb" />
-              </button>
-            </div>
+            </section>
           </div>
         )}
 
         {tab === "chart" && (
-          <div className="topbar-settings__list">
-            <div className="jp-chart-head">
-              <h2 className="settings-app__heading">{jt.tabChart}</h2>
-              <div className="topbar-seg">
+          <div className="jp-desk__single">
+            <div className="jp-desk__section-head">
+              <div>
+                <h2 className="jp-desk__col-title">{jt.tabChart}</h2>
+                <p className="jp-desk__col-desc">{jt.stepDesc}</p>
+              </div>
+              <div className="jp-desk__pills">
                 {(["hiragana", "katakana", "kanji"] as const).map((ct) => (
                   <button
                     key={ct}
                     type="button"
-                    className={`topbar-seg__btn${chartTab === ct ? " is-active" : ""}`}
+                    className={`jp-desk__pill${chartTab === ct ? " is-active" : ""}`}
                     onClick={() => setChartTab(ct)}
                   >
-                    {ct === "hiragana" ? "あ" : ct === "katakana" ? "ア" : "漢"}
+                    {ct === "hiragana" ? jt.chartHiragana : ct === "katakana" ? jt.chartKatakana : jt.chartKanji}
                   </button>
                 ))}
               </div>
             </div>
 
-            <div className={`jp-chart-grid${chartTab === "kanji" ? " is-kanji" : ""}`}>
+            <div className={`jp-desk__chart-grid${chartTab === "kanji" ? " is-kanji" : ""}`}>
               {chartCards.map((c) => {
                 const st = progress.items[c.id];
                 const mastered = (st?.streak ?? 0) >= 3;
                 return (
                   <div
                     key={c.id}
-                    className={`jp-chart-cell${mastered ? " is-mastered" : ""}`}
-                    title={c.meaning ? `${c.char} (${c.reading}) — ${c.meaning[prefs.language]}` : `${c.char} = ${c.romaji}`}
+                    className={`jp-desk__chart-cell${mastered ? " is-mastered" : ""}`}
+                    title={c.meaning ? `${c.char} (${c.reading}) ? ${c.meaning[prefs.language]}` : `${c.char} = ${c.romaji}`}
                   >
-                    <span className="jp-chart-cell__char">{c.char}</span>
-                    <span className="jp-chart-cell__romaji">
+                    <span className="jp-desk__chart-char">{c.char}</span>
+                    <span className="jp-desk__chart-romaji">
                       {c.meaning ? c.meaning[prefs.language].split(" / ")[0] : c.romaji}
                     </span>
                   </div>
@@ -336,74 +361,145 @@ export function JapaneseWindow() {
         )}
 
         {tab === "stats" && (
-          <div className="topbar-settings__list">
-            <h2 className="settings-app__heading">{jt.tabStats}</h2>
-
-            <div className="jp-stats-grid">
-              <div className="jp-stat-box">
-                <Flame size={15} />
-                <div className="jp-stat-box__val">{progress.streak}</div>
-                <div className="jp-stat-box__lbl">{jt.streakLabel}</div>
-              </div>
-              <div className="jp-stat-box">
-                <Trophy size={15} />
-                <div className="jp-stat-box__val">{progress.bestStreak}</div>
-                <div className="jp-stat-box__lbl">{jt.bestStreakLabel}</div>
-              </div>
-              <div className="jp-stat-box">
-                <div className="jp-stat-box__val">{accuracy}%</div>
-                <div className="jp-stat-box__lbl">{jt.accuracyLabel}</div>
-              </div>
-              <div className="jp-stat-box">
-                <div className="jp-stat-box__val">{totalAnswered}</div>
-                <div className="jp-stat-box__lbl">{jt.answeredLabel}</div>
+          <div className="jp-desk__single">
+            <div className="jp-desk__section-head">
+              <div>
+                <h2 className="jp-desk__col-title">{jt.tabStats}</h2>
+                <p className="jp-desk__col-desc">{jt.todayProgress}</p>
               </div>
             </div>
 
-            <div className="topbar-settings__row is-col">
-              <div className="jp-prog-head">
-                <span>🎯 {jt.todayProgress}</span>
+            <div className="jp-desk__kpi-grid">
+              <div className="jp-desk__kpi">
+                <Flame size={16} className="jp-desk__kpi-icon" />
+                <div className="jp-desk__kpi-val">{progress.streak}</div>
+                <div className="jp-desk__kpi-lbl">{jt.streakLabel}</div>
+              </div>
+              <div className="jp-desk__kpi">
+                <Trophy size={16} className="jp-desk__kpi-icon" />
+                <div className="jp-desk__kpi-val">{progress.bestStreak}</div>
+                <div className="jp-desk__kpi-lbl">{jt.bestStreakLabel}</div>
+              </div>
+              <div className="jp-desk__kpi">
+                <BarChart2 size={16} className="jp-desk__kpi-icon" />
+                <div className="jp-desk__kpi-val">{accuracy}%</div>
+                <div className="jp-desk__kpi-lbl">{jt.accuracyLabel}</div>
+              </div>
+              <div className="jp-desk__kpi">
+                <BookOpen size={16} className="jp-desk__kpi-icon" />
+                <div className="jp-desk__kpi-val">{totalAnswered}</div>
+                <div className="jp-desk__kpi-lbl">{jt.answeredLabel}</div>
+              </div>
+            </div>
+
+            <div className="jp-desk__prog-card">
+              <div className="jp-desk__prog-head">
+                <span>{jt.todayProgress}</span>
                 <span>
-                  {dailyDone}/{cfg.dailyGoal} {goalMet ? `· ${jt.goalReached}` : `(${dailyPct}%)`}
+                  {dailyDone}/{cfg.dailyGoal} {goalMet ? `\u00B7 ${jt.goalReached}` : `(${dailyPct}%)`}
                 </span>
               </div>
-              <div className="topbar-monitor__bar">
-                <div
-                  className={`topbar-monitor__fill ${goalMet ? "is-ram" : "is-cpu"}`}
-                  style={{ width: `${dailyPct}%` }}
-                />
+              <div className="jp-desk__step-track">
+                <div className="jp-desk__step-fill" style={{ width: `${dailyPct}%` }} />
               </div>
             </div>
 
-            {[
-              { label: jt.step1, m: hiraM },
-              { label: jt.step2, m: kataM },
-              { label: jt.step3, m: kanjiM },
-            ].map((row) => {
-              const pct = row.m.total > 0 ? Math.round((row.m.mastered / row.m.total) * 100) : 0;
-              return (
-                <div key={row.label} className="topbar-settings__row is-col">
-                  <div className="jp-prog-head">
-                    <span>{row.label}</span>
-                    <span>
-                      {row.m.mastered}/{row.m.total} ({pct}%)
-                    </span>
-                  </div>
-                  <div className="topbar-monitor__bar">
-                    <div className="topbar-monitor__fill is-cpu" style={{ width: `${pct}%` }} />
-                  </div>
-                </div>
-              );
-            })}
+            <div className="jp-desk__prog-card">
+              <div className="jp-desk__prog-head">
+                <span>{jt.heatmapTitle}</span>
+                <span>{jt.srsDueLabel}: {dueCount}</span>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(14, 1fr)", gap: 5, marginTop: 8 }}>
+                {heatmapDays.map((day) => {
+                  const lvl = day.count === 0 ? 0 : day.count < 5 ? 1 : day.count < 12 ? 2 : day.count < 20 ? 3 : 4;
+                  const bg =
+                    lvl === 0 ? "rgba(128,128,128,0.16)" :
+                    lvl === 1 ? "rgba(16,185,129,0.32)" :
+                    lvl === 2 ? "rgba(16,185,129,0.55)" :
+                    lvl === 3 ? "rgba(16,185,129,0.78)" :
+                    "#10b981";
+                  return (
+                    <div
+                      key={day.date}
+                      title={`${day.date}: ${day.count}`}
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        alignItems: "center",
+                        gap: 4,
+                      }}
+                    >
+                      <div style={{ width: "100%", height: 22, borderRadius: 5, background: bg }} />
+                      <span style={{ fontSize: 9, opacity: 0.65 }}>{day.label}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
 
-            <div className="topbar-settings__row">
-              <div className="topbar-settings__text">
-                <span className="topbar-settings__label">{jt.resetProgress}</span>
-                {resetNote && <span className="topbar-settings__desc">{jt.resetDone}</span>}
+            <div className="jp-desk__prog-card">
+              <div className="jp-desk__prog-head">
+                <span>{jt.weakestTitle}</span>
+                <span>{weakestCards.length}</span>
+              </div>
+              {weakestCards.length === 0 ? (
+                <div style={{ fontSize: 12, opacity: 0.65, marginTop: 6 }}>{jt.weakestEmpty}</div>
+              ) : (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
+                  {weakestCards.map(({ card, accuracy: acc }) => (
+                    <div
+                      key={card.id}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        padding: "4px 9px",
+                        borderRadius: 8,
+                        background: "rgba(239, 68, 68, 0.12)",
+                        border: "1px solid rgba(239, 68, 68, 0.25)",
+                        fontSize: 12,
+                      }}
+                    >
+                      <strong style={{ fontSize: 15 }}>{card.char}</strong>
+                      <span style={{ opacity: 0.8 }}>{card.romaji}</span>
+                      <span style={{ fontSize: 10.5, opacity: 0.7 }}>{acc}%</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="jp-desk__prog-list">
+              {[
+                { label: jt.step1, m: hiraM },
+                { label: jt.step2, m: kataM },
+                { label: jt.step3, m: kanjiM },
+              ].map((row) => {
+                const pct = row.m.total > 0 ? Math.round((row.m.mastered / row.m.total) * 100) : 0;
+                return (
+                  <div key={row.label} className="jp-desk__prog-card">
+                    <div className="jp-desk__prog-head">
+                      <span>{row.label}</span>
+                      <span>
+                        {row.m.mastered}/{row.m.total} ({pct}%)
+                      </span>
+                    </div>
+                    <div className="jp-desk__step-track">
+                      <div className="jp-desk__step-fill" style={{ width: `${pct}%` }} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="jp-desk__row" style={{ marginTop: 12 }}>
+              <div className="jp-desk__row-info">
+                <span className="jp-desk__row-label">{jt.resetProgress}</span>
+                {resetNote && <span className="jp-desk__row-desc">{jt.resetDone}</span>}
               </div>
               <button
                 type="button"
-                className="topbar-settings__btn is-danger"
+                className="jp-desk__danger-btn"
                 onClick={() => {
                   const fresh = { ...DEFAULT_JP_PROGRESS, dailyDate: todayKey() };
                   saveJpProgress(fresh);
@@ -412,13 +508,41 @@ export function JapaneseWindow() {
                   window.setTimeout(() => setResetNote(false), 1800);
                 }}
               >
-                <RotateCcw size={12} />
+                <RotateCcw size={13} />
                 <span>{jt.resetProgress}</span>
               </button>
             </div>
           </div>
         )}
       </main>
+
+      {/* Bottom Tab Navigation */}
+      <nav className="jp-desk__bottom-nav" aria-label="Kana Pop navigation">
+        <button
+          type="button"
+          className={`jp-desk__nav-btn${tab === "learn" ? " is-active" : ""}`}
+          onClick={() => setTab("learn")}
+        >
+          <BookOpen size={17} strokeWidth={2} />
+          <span>{jt.tabLearn}</span>
+        </button>
+        <button
+          type="button"
+          className={`jp-desk__nav-btn${tab === "chart" ? " is-active" : ""}`}
+          onClick={() => setTab("chart")}
+        >
+          <BarChart2 size={17} strokeWidth={2} />
+          <span>{jt.tabChart}</span>
+        </button>
+        <button
+          type="button"
+          className={`jp-desk__nav-btn${tab === "stats" ? " is-active" : ""}`}
+          onClick={() => setTab("stats")}
+        >
+          <Trophy size={17} strokeWidth={2} />
+          <span>{jt.tabStats}</span>
+        </button>
+      </nav>
     </div>
   );
 }

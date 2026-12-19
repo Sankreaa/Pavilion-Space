@@ -1,11 +1,12 @@
 mod genie;
 mod media;
+mod moodboard;
 mod shell;
 mod system_status;
 mod taskbar;
 mod tray;
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,8 +28,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const TOPBAR_HEIGHT: f64 = 30.0;
-const TOPBAR_EXPANDED_HEIGHT: f64 = 430.0;
-const DOCK_WINDOW_HEIGHT: f64 = 112.0;
+const TOPBAR_EXPANDED_HEIGHT: f64 = 640.0;
+const DOCK_WINDOW_HEIGHT: f64 = 240.0;
 const DOCK_BOTTOM_MARGIN: f64 = 8.0;
 const DOCK_PILL_HEIGHT: f64 = 56.0;
 const DOCK_ICON_SIZE: f64 = 48.0;
@@ -38,8 +39,8 @@ const DOCK_BORDER: f64 = 1.0;
 const DOCK_DIVIDER_EXTRA: f64 = 16.0;
 const DOCK_RESERVED_HEIGHT: f64 = DOCK_PILL_HEIGHT + DOCK_BOTTOM_MARGIN;
 
-const MONITOR_TICK: Duration = Duration::from_millis(1000);
-const WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion --disable-background-networking --disable-component-update --disable-extensions --disable-sync --disable-speech-api --disk-cache-size=1 --media-cache-size=1 --js-flags=--max-old-space-size=64";
+const MONITOR_TICK: Duration = Duration::from_millis(1500);
+const WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion,msWebOOUI,msPdfOOUI,SpareRendererForSitePerProcess --disable-background-networking --disable-component-update --disable-extensions --disable-sync --disable-speech-api --disable-gpu-shader-disk-cache --renderer-process-limit=1 --disk-cache-size=1 --media-cache-size=1 --js-flags=--max-old-space-size=64";
 
 static MONITOR_PHYS_X: AtomicI32 = AtomicI32::new(0);
 static MONITOR_PHYS_Y: AtomicI32 = AtomicI32::new(0);
@@ -48,22 +49,23 @@ static MONITOR_PHYS_H: AtomicI32 = AtomicI32::new(1080);
 static MONITOR_SCALE_MILLI: AtomicI32 = AtomicI32::new(1000);
 static MONITOR_RUNNING: AtomicBool = AtomicBool::new(false);
 static MERGE_TITLEBAR_ENABLED: AtomicBool = AtomicBool::new(true);
-static AUTOHIDE_TOPBAR_TABBED: AtomicBool = AtomicBool::new(true);
+static AUTOHIDE_TOPBAR_TABBED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq)]
 struct ActiveWindowState {
     has_window: bool,
     maximized: bool,
+    merged: bool,
 }
 
 #[inline]
 fn pill_width_logical(item_count: usize) -> f64 {
-    let count = (item_count + 1).max(1) as f64;
+    let count = (item_count + 2).max(1) as f64;
     DOCK_BORDER * 2.0
         + DOCK_PADDING_X * 2.0
         + DOCK_ICON_SIZE * count
         + DOCK_GAP * (count - 1.0)
-        + DOCK_DIVIDER_EXTRA
+        + DOCK_DIVIDER_EXTRA * 2.0
 }
 
 fn sync_dock_pill_width(item_count: usize) {
@@ -189,6 +191,74 @@ fn trim_working_set() {
     unsafe {
         SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
+    // Cooldown so rapid popup closes don't spam full process-list scans
+    static LAST_TRIM_EPOCH: AtomicU64 = AtomicU64::new(0);
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let prev_s = LAST_TRIM_EPOCH.load(Ordering::Relaxed);
+    if now_s.saturating_sub(prev_s) < 30 {
+        return;
+    }
+    LAST_TRIM_EPOCH.store(now_s, Ordering::Relaxed);
+
+    // Also trim descendant msedgewebview2.exe processes where most of the RAM sits
+    thread::spawn(|| {
+        use std::collections::{HashMap, HashSet, VecDeque};
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+        };
+
+        let Ok(mut sys) = System::new() else {
+            return;
+        };
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let root_pid = Pid::from_u32(std::process::id());
+        let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
+        for (pid, proc_info) in sys.processes() {
+            if let Some(parent) = proc_info.parent() {
+                children.entry(parent).or_default().push(*pid);
+            }
+        }
+        let mut queue = VecDeque::new();
+        let mut seen = HashSet::new();
+        queue.push_back(root_pid);
+        seen.insert(root_pid);
+        while let Some(curr) = queue.pop_front() {
+            if let Some(list) = children.get(&curr) {
+                for &child in list {
+                    if !seen.insert(child) {
+                        continue;
+                    }
+                    queue.push_back(child);
+                    let is_webview = sys
+                        .process(child)
+                        .map(|pr| pr.name().to_string_lossy().to_ascii_lowercase().contains("webview2"))
+                        .unwrap_or(false);
+                    if is_webview {
+                        unsafe {
+                            let h = OpenProcess(
+                                PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                                0,
+                                child.as_u32(),
+                            );
+                            if !h.is_null() {
+                                SetProcessWorkingSetSize(h, usize::MAX, usize::MAX);
+                                CloseHandle(h);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn emit_to_topbars<S: Serialize + Clone>(app: &tauri::AppHandle, event: &str, payload: S) {
@@ -221,6 +291,11 @@ fn wake_monitor() {
     }
 }
 
+static LAST_WIN_STATE: OnceLock<Mutex<ActiveWindowState>> = OnceLock::new();
+static IS_FULLSCREEN_SHARED: AtomicBool = AtomicBool::new(false);
+static BOOT_INSTANT: OnceLock<Instant> = OnceLock::new();
+static LAST_LOC_WAKE_MS: AtomicU64 = AtomicU64::new(0);
+
 unsafe extern "system" fn fg_win_event_cb(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -233,8 +308,17 @@ unsafe extern "system" fn fg_win_event_cb(
     if id_object != 0 || hwnd.is_null() {
         return;
     }
-    if event == EVENT_OBJECT_LOCATIONCHANGE && hwnd != GetForegroundWindow() {
-        return;
+    if event == EVENT_OBJECT_LOCATIONCHANGE {
+        if hwnd != GetForegroundWindow() {
+            return;
+        }
+        // Throttle rapid drag/resize location events to ~12Hz so they never cause a wake storm
+        let now_ms = BOOT_INSTANT.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        let prev = LAST_LOC_WAKE_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) < 80 {
+            return;
+        }
+        LAST_LOC_WAKE_MS.store(now_ms, Ordering::Relaxed);
     }
     FG_EVENT_DIRTY.store(true, Ordering::Release);
     wake_monitor();
@@ -334,116 +418,92 @@ fn start_system_monitor(app: tauri::AppHandle) {
         return;
     }
 
+    // Thread 1 (Fast 0ms hot-path): foreground, active window controls, titlebar merge, fullscreen.
+    // Isolated from COM/WinRT/icon extraction so window interactions never stall at startup or runtime.
+    let app_fast = app.clone();
     thread::spawn(move || {
-        let mut tick: u64 = 0;
         let mut last_fg_hwnd: isize = 0;
         let mut is_fs = false;
+        let mut fs_pending_since: Option<Instant> = None;
         let mut last_title = String::new();
+    let mut last_icon_hwnd: isize = -1;
         let mut last_win_state: Option<ActiveWindowState> = None;
-        let mut last_net: Option<NetworkStats> = None;
-        let mut last_taskbar_fp: Option<u64> = None;
-        let mut last_status: Option<system_status::SystemStatus> = None;
-        let mut last_media: Option<Option<media::MediaInfo>> = None;
-        let mut was_dock_visible = shell::is_dock_visible();
-        let mut last_periodic = Instant::now() - MONITOR_TICK;
+        let fallback_tick = Duration::from_millis(1200);
+        let mut last_check = Instant::now() - fallback_tick;
 
         let pair = MONITOR_WAKE.get_or_init(|| (Mutex::new(false), Condvar::new()));
 
         while MONITOR_RUNNING.load(Ordering::Relaxed) {
             let fg_dirty = FG_EVENT_DIRTY.swap(false, Ordering::AcqRel);
             let now = Instant::now();
-            let periodic_due = now.duration_since(last_periodic) >= MONITOR_TICK;
+            let fallback_due = now.duration_since(last_check) >= fallback_tick;
 
-            // Event-driven foreground/maximize/fullscreen sync (0ms on WinEvent, 1s fallback)
             let fg_hwnd = unsafe { GetForegroundWindow() as isize };
-            if fg_dirty || periodic_due || fg_hwnd != last_fg_hwnd {
+            if fg_dirty || fallback_due || fg_hwnd != last_fg_hwnd || (fs_pending_since.is_some() && !is_fs) {
+                last_check = now;
                 last_fg_hwnd = fg_hwnd;
 
-                is_fs = shell::is_foreground_fullscreen(
+                let raw_is_fs = shell::is_foreground_fullscreen(
                     MONITOR_PHYS_X.load(Ordering::Relaxed),
                     MONITOR_PHYS_Y.load(Ordering::Relaxed),
                     MONITOR_PHYS_W.load(Ordering::Relaxed),
                     MONITOR_PHYS_H.load(Ordering::Relaxed),
                 );
+                // Debounce fullscreen entry (220ms) so transient 1-frame maximize rects never hide Top Bar briefly;
+                // exiting fullscreen restores Top Bar immediately (0ms).
+                if raw_is_fs {
+                    let started = *fs_pending_since.get_or_insert(now);
+                    if now.duration_since(started) >= Duration::from_millis(220) {
+                        is_fs = true;
+                    }
+                } else {
+                    fs_pending_since = None;
+                    is_fs = false;
+                }
+                IS_FULLSCREEN_SHARED.store(is_fs, Ordering::Relaxed);
                 shell::set_fullscreen_active(is_fs);
+                shell::sync_secondary_fullscreen();
 
                 let title = read_active_window_title();
                 if title != last_title {
-                    emit_to_topbars(&app, "pavilion://active-window", &title);
-                    last_title = title;
+                    emit_to_topbars(&app_fast, "pavilion://active-window", &title);
+                    last_title = title.clone();
+                }
+                if fg_hwnd != last_icon_hwnd {
+                    let icon = if title == "Desktop" {
+                        None
+                    } else {
+                        taskbar::active_window_icon_for_hwnd(fg_hwnd)
+                    };
+                    emit_to_topbars(&app_fast, "pavilion://active-window-icon", &icon);
+                    last_icon_hwnd = fg_hwnd;
                 }
 
-                let (has_window, maximized) = taskbar::sync_maximized_titlebar(
+                let (has_window, maximized, merged) = taskbar::sync_maximized_titlebar(
                     fg_hwnd,
                     is_fs,
                     MERGE_TITLEBAR_ENABLED.load(Ordering::Relaxed),
                     AUTOHIDE_TOPBAR_TABBED.load(Ordering::Relaxed),
                 );
-                let st = ActiveWindowState { has_window, maximized };
+                let st = ActiveWindowState { has_window, maximized, merged };
+                if let Ok(mut guard) = LAST_WIN_STATE
+                    .get_or_init(|| Mutex::new(st))
+                    .lock()
+                {
+                    *guard = st;
+                }
                 if last_win_state != Some(st) {
-                    emit_to_topbars(&app, "pavilion://active-window-state", st);
+                    emit_to_topbars(&app_fast, "pavilion://active-window-state", st);
                     last_win_state = Some(st);
                 }
             }
 
-            if periodic_due {
-                last_periodic = now;
-
-                // Refresh Wi-Fi via native wlanapi.dll every 10s & free idle sysinfo table
-                if tick % 10 == 0 {
-                    system_status::refresh_wifi_async();
-                    system_status::drop_idle_system_monitor();
-                }
-
-                // Trim unused Rust working-set pages after startup settles (~6s) and every 60s
-                if tick == 6 || (tick > 0 && tick % 60 == 0) {
-                    trim_working_set();
-                }
-
-                // Network every 1s; Dock EnumWindows throttled to 4s while auto-hidden (instant on reveal)
-                if !is_fs {
-                    let net_state = app.state::<Mutex<NetworkState>>();
-                    let stats = sample_network_stats(&net_state);
-                    if last_net != Some(stats) {
-                        emit_to_topbars(&app, "pavilion://network", stats);
-                        last_net = Some(stats);
-                    }
-
-                    let dock_vis = shell::is_dock_visible();
-                    let dock_just_shown = dock_vis && !was_dock_visible;
-                    was_dock_visible = dock_vis;
-
-                    if dock_vis || dock_just_shown || tick % 4 == 0 {
-                        let items = taskbar::list_taskbar_items();
-                        let fp = taskbar::compute_fingerprint(&items);
-                        if last_taskbar_fp != Some(fp) {
-                            sync_dock_pill_width(items.len());
-                            emit_to_dock(&app, "pavilion://taskbar", &items);
-                            last_taskbar_fp = Some(fp);
-                        }
-                    }
-                }
-
-                // System status + WinRT Media staggered to every 2s
-                if !is_fs && tick % 2 == 0 {
-                    let status = system_status::read_system_status();
-                    if last_status.as_ref() != Some(&status) {
-                        emit_to_topbars(&app, "pavilion://system-status", &status);
-                        last_status = Some(status);
-                    }
-
-                    let current_media = media::read_media_info();
-                    if last_media.as_ref() != Some(&current_media) {
-                        emit_to_topbars(&app, "pavilion://media", &current_media);
-                        last_media = Some(current_media);
-                    }
-                }
-
-                tick = tick.wrapping_add(1);
-            }
-
-            // Sleep until next 1s periodic tick or instant wake from SetWinEventHook
-            let wait_dur = MONITOR_TICK.saturating_sub(last_periodic.elapsed());
+            let base_wait = fallback_tick.saturating_sub(last_check.elapsed());
+            let wait_dur = if fs_pending_since.is_some() && !is_fs {
+                base_wait.min(Duration::from_millis(120))
+            } else {
+                base_wait
+            };
             if let Ok(mut woken) = pair.0.lock() {
                 if !*woken && !FG_EVENT_DIRTY.load(Ordering::Acquire) {
                     let (guard, _) = pair.1.wait_timeout(woken, wait_dur).unwrap_or_else(|e| e.into_inner());
@@ -452,6 +512,145 @@ fn start_system_monitor(app: tauri::AppHandle) {
                 *woken = false;
             }
         }
+    });
+
+    // Thread 2 (Background telemetry & Dock): network, Dock icons, WASAPI audio, WinRT media, stale-state cleanup.
+    thread::spawn(move || {
+        let mut tick: u64 = 0;
+        let mut last_net: Option<NetworkStats> = None;
+        let mut last_taskbar_fp: Option<u64> = None;
+        let mut last_status: Option<system_status::SystemStatus> = None;
+        let mut last_media: Option<Option<media::MediaInfo>> = None;
+        let mut was_dock_visible = shell::is_dock_visible();
+        let mut keep_awake_applied = false;
+        let mut low_battery_mode = false;
+
+        while MONITOR_RUNNING.load(Ordering::Relaxed) {
+            system_status::sync_keep_awake_on_thread(&mut keep_awake_applied);
+            let is_fs = IS_FULLSCREEN_SHARED.load(Ordering::Relaxed);
+
+            // Refresh Wi-Fi via native wlanapi.dll every 10s & free idle sysinfo table
+            if tick % 10 == 0 {
+                system_status::refresh_wifi_async();
+                system_status::drop_idle_system_monitor();
+            }
+
+            // Detect resolution / DPI / primary monitor geometry changes every 2s and re-layout overlays live
+            if tick > 0 && tick % 2 == 0 {
+                if let Ok(Some(mon)) = app.primary_monitor() {
+                    let mx = mon.position().x;
+                    let my = mon.position().y;
+                    let mw = mon.size().width as i32;
+                    let mh = mon.size().height as i32;
+                    let mscale = mon.scale_factor();
+                    let mscale_milli = (mscale * 1000.0).round() as i32;
+
+                    if mx != MONITOR_PHYS_X.load(Ordering::Relaxed)
+                        || my != MONITOR_PHYS_Y.load(Ordering::Relaxed)
+                        || mw != MONITOR_PHYS_W.load(Ordering::Relaxed)
+                        || mh != MONITOR_PHYS_H.load(Ordering::Relaxed)
+                        || mscale_milli != MONITOR_SCALE_MILLI.load(Ordering::Relaxed)
+                    {
+                        MONITOR_PHYS_X.store(mx, Ordering::Relaxed);
+                        MONITOR_PHYS_Y.store(my, Ordering::Relaxed);
+                        MONITOR_PHYS_W.store(mw, Ordering::Relaxed);
+                        MONITOR_PHYS_H.store(mh, Ordering::Relaxed);
+                        MONITOR_SCALE_MILLI.store(mscale_milli, Ordering::Relaxed);
+
+                        let screen_w = mw as f64 / mscale;
+                        let dock_window_w = (screen_w - 32.0).clamp(600.0, 1600.0);
+                        let top_phys_h = ((TOPBAR_HEIGHT * mscale).round() as i32).max(1);
+                        let dock_phys_w = ((dock_window_w * mscale).round() as i32).max(1);
+                        let dock_phys_h = ((DOCK_WINDOW_HEIGHT * mscale).round() as i32).max(1);
+                        let dock_reserved_phys = if shell::is_autohide_dock() {
+                            0
+                        } else {
+                            ((DOCK_RESERVED_HEIGHT * mscale).round() as i32).max(1)
+                        };
+                        let work_bottom_phys = if shell::is_native_taskbar_hidden() {
+                            my + mh
+                        } else {
+                            work_area().map(|(_, _, _, b)| b).unwrap_or(my + mh)
+                        };
+                        let dock_x_phys = mx + ((mw - dock_phys_w) / 2).max(0);
+                        let dock_y_phys = (work_bottom_phys - dock_phys_h).max(my);
+                        let pill_h_phys = ((DOCK_PILL_HEIGHT * mscale).round() as i32).max(1);
+                        let margin_phys = ((DOCK_BOTTOM_MARGIN * mscale).round() as i32).max(1);
+                        let pill_bottom = dock_y_phys + dock_phys_h - margin_phys;
+                        let pill_top = pill_bottom - pill_h_phys;
+
+                        shell::relayout_primary_overlays(
+                            mx,
+                            my,
+                            mw,
+                            mh,
+                            top_phys_h,
+                            dock_x_phys,
+                            dock_y_phys,
+                            dock_phys_w,
+                            dock_phys_h,
+                            dock_reserved_phys,
+                            pill_top,
+                            pill_bottom,
+                        );
+                    }
+                }
+            }
+
+            // Prune dead/externally-restored HWNDs from SAVED_WINDOWS & TUCKED_HWNDS every 30s
+            if tick > 0 && tick % 30 == 0 {
+                taskbar::prune_stale_windows();
+            }
+
+            // Trim unused Rust working-set pages after startup settles (~6s) and every 60s
+            if tick == 6 || (tick > 0 && tick % 60 == 0) {
+                trim_working_set();
+            }
+
+            // Network every 1s; Dock EnumWindows throttled to 4s while auto-hidden (instant on reveal)
+            if !is_fs {
+                let net_state = app.state::<Mutex<NetworkState>>();
+                let stats = sample_network_stats(&net_state);
+                if last_net != Some(stats) {
+                    emit_to_topbars(&app, "pavilion://network", stats);
+                    last_net = Some(stats);
+                }
+
+                let dock_vis = shell::is_dock_visible();
+                let dock_just_shown = dock_vis && !was_dock_visible;
+                was_dock_visible = dock_vis;
+
+                if dock_vis || dock_just_shown || tick % 4 == 0 {
+                    let items = taskbar::list_taskbar_items();
+                    let fp = taskbar::compute_fingerprint(&items);
+                    if last_taskbar_fp != Some(fp) {
+                        sync_dock_pill_width(items.len());
+                        emit_to_dock(&app, "pavilion://taskbar", &items);
+                        last_taskbar_fp = Some(fp);
+                    }
+                }
+            }
+
+            // System status + WinRT Media staggered to every 2s
+            if !is_fs && tick % 2 == 0 {
+                let status = system_status::read_system_status();
+                low_battery_mode = !status.battery_charging && matches!(status.battery_percent, Some(p) if p <= 20);
+                if last_status.as_ref() != Some(&status) {
+                    emit_to_topbars(&app, "pavilion://system-status", &status);
+                    last_status = Some(status);
+                }
+
+                let current_media = media::read_media_info();
+                if last_media.as_ref() != Some(&current_media) {
+                    emit_to_topbars(&app, "pavilion://media", &current_media);
+                    last_media = Some(current_media);
+                }
+            }
+
+            tick = tick.wrapping_add(1);
+            thread::sleep(if low_battery_mode { MONITOR_TICK * 2 } else { MONITOR_TICK });
+        }
+        system_status::clear_keep_awake_on_thread(&mut keep_awake_applied);
     });
 }
 
@@ -463,6 +662,33 @@ fn network_stats(state: tauri::State<'_, Mutex<NetworkState>>) -> NetworkStats {
 #[tauri::command]
 fn active_window() -> String {
     read_active_window_title()
+}
+
+#[tauri::command]
+fn active_window_icon() -> Option<String> {
+    let hwnd = unsafe { GetForegroundWindow() } as isize;
+    if hwnd == 0 || read_active_window_title() == "Desktop" {
+        return None;
+    }
+    taskbar::active_window_icon_for_hwnd(hwnd)
+}
+
+#[tauri::command]
+fn active_window_state() -> ActiveWindowState {
+    if let Some(lock) = LAST_WIN_STATE.get() {
+        if let Ok(guard) = lock.lock() {
+            return *guard;
+        }
+    }
+    let fg_hwnd = unsafe { GetForegroundWindow() as isize };
+    let is_fs = IS_FULLSCREEN_SHARED.load(Ordering::Relaxed);
+    let (has_window, maximized, merged) = taskbar::sync_maximized_titlebar(
+        fg_hwnd,
+        is_fs,
+        MERGE_TITLEBAR_ENABLED.load(Ordering::Relaxed),
+        AUTOHIDE_TOPBAR_TABBED.load(Ordering::Relaxed),
+    );
+    ActiveWindowState { has_window, maximized, merged }
 }
 
 #[tauri::command]
@@ -492,6 +718,9 @@ fn set_topbar_expanded(window: tauri::WebviewWindow, expanded: bool) {
     } else {
         TOPBAR_HEIGHT
     };
+    if window.label() == "topbar" {
+        shell::set_topbar_expanded_flag(expanded);
+    }
     shell::set_topbar_height_for_hwnd(hwnd, ((h * scale).round() as i32).max(1));
 }
 
@@ -501,43 +730,56 @@ fn set_dock_menu_open(open: bool) {
 }
 
 #[tauri::command]
-fn get_system_status() -> system_status::SystemStatus {
-    system_status::read_system_status()
+async fn get_system_status() -> system_status::SystemStatus {
+    tauri::async_runtime::spawn_blocking(system_status::read_system_status)
+        .await
+        .unwrap_or_else(|_| system_status::read_system_status())
 }
 
 #[tauri::command]
-fn get_system_monitor() -> system_status::SystemMonitorStats {
-    system_status::read_system_monitor()
+async fn get_system_monitor() -> system_status::SystemMonitorStats {
+    tauri::async_runtime::spawn_blocking(system_status::read_system_monitor)
+        .await
+        .unwrap_or_else(|_| system_status::read_system_monitor())
 }
 
 #[tauri::command]
-fn get_media_info() -> Option<media::MediaInfo> {
-    media::read_media_info()
+async fn get_media_info() -> Option<media::MediaInfo> {
+    tauri::async_runtime::spawn_blocking(media::read_media_info)
+        .await
+        .ok()
+        .flatten()
 }
 
 #[tauri::command]
-fn media_control(
+async fn media_control(
     app: tauri::AppHandle,
     action: String,
 ) -> Result<Option<media::MediaInfo>, String> {
-    let updated = media::media_control(&action)?;
+    let updated = tauri::async_runtime::spawn_blocking(move || media::media_control(&action))
+        .await
+        .map_err(|e| e.to_string())??;
     emit_to_topbars(&app, "pavilion://media", &updated);
     Ok(updated)
 }
 
 #[tauri::command]
-fn toggle_mute(app: tauri::AppHandle) -> Result<system_status::SystemStatus, String> {
-    let updated = system_status::toggle_mute()?;
+async fn toggle_mute(app: tauri::AppHandle) -> Result<system_status::SystemStatus, String> {
+    let updated = tauri::async_runtime::spawn_blocking(system_status::toggle_mute)
+        .await
+        .map_err(|e| e.to_string())??;
     emit_to_topbars(&app, "pavilion://system-status", &updated);
     Ok(updated)
 }
 
 #[tauri::command]
-fn set_volume(
+async fn set_volume(
     app: tauri::AppHandle,
     percent: u8,
 ) -> Result<system_status::SystemStatus, String> {
-    let updated = system_status::set_volume(percent)?;
+    let updated = tauri::async_runtime::spawn_blocking(move || system_status::set_volume(percent))
+        .await
+        .map_err(|e| e.to_string())??;
     emit_to_topbars(&app, "pavilion://system-status", &updated);
     Ok(updated)
 }
@@ -548,30 +790,42 @@ fn get_autostart() -> bool {
 }
 
 #[tauri::command]
-fn set_autostart(enabled: bool) -> Result<bool, String> {
-    system_status::set_autostart_enabled(enabled)
+async fn set_autostart(enabled: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || system_status::set_autostart_enabled(enabled))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn close_window(hwnd: isize) -> Result<(), String> {
-    shell::close_window(hwnd)
+async fn close_window(hwnd: isize) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || shell::close_window(hwnd))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn taskbar_items() -> Vec<taskbar::TaskbarItem> {
-    let items = taskbar::list_taskbar_items();
-    sync_dock_pill_width(items.len());
-    items
+async fn taskbar_items() -> Vec<taskbar::TaskbarItem> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let items = taskbar::list_taskbar_items();
+        sync_dock_pill_width(items.len());
+        items
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
-fn activate_taskbar_item(
+async fn activate_taskbar_item(
     target: String,
     hwnd: Option<isize>,
     icon_x: Option<i32>,
     icon_y: Option<i32>,
 ) -> Result<String, String> {
-    taskbar::activate_item(&target, hwnd, icon_x, icon_y).map(str::to_string)
+    tauri::async_runtime::spawn_blocking(move || {
+        taskbar::activate_item(&target, hwnd, icon_x, icon_y).map(str::to_string)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -580,70 +834,85 @@ fn running_apps() -> Vec<String> {
 }
 
 #[tauri::command]
-fn launch_dock_app(id: String) -> Result<(), String> {
-    shell::launch_dock_app(&id)
+async fn launch_dock_app(id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || shell::launch_dock_app(&id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn get_tray_items() -> Vec<tray::TrayItem> {
-    tray::list_tray_items()
+async fn get_tray_items() -> Vec<tray::TrayItem> {
+    tauri::async_runtime::spawn_blocking(tray::list_tray_items)
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
-fn activate_tray_item(pid: u32, exe_path: String) -> Result<(), String> {
-    tray::activate_tray_item(pid, &exe_path)
+async fn activate_tray_item(pid: u32, exe_path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || tray::activate_tray_item(pid, &exe_path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn quit_tray_item(pid: u32) -> Result<(), String> {
-    tray::quit_tray_item(pid)
+async fn quit_tray_item(pid: u32) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || tray::quit_tray_item(pid))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn open_native_tray() {
-    tray::open_native_tray();
+async fn open_native_tray() {
+    let _ = tauri::async_runtime::spawn_blocking(tray::open_native_tray).await;
 }
 
 #[tauri::command]
-fn toggle_mic_mute(app: tauri::AppHandle) -> Result<system_status::SystemStatus, String> {
-    let status = system_status::toggle_mic_mute()?;
+async fn toggle_mic_mute(app: tauri::AppHandle) -> Result<system_status::SystemStatus, String> {
+    let status = tauri::async_runtime::spawn_blocking(system_status::toggle_mic_mute)
+        .await
+        .map_err(|e| e.to_string())??;
     emit_to_topbars(&app, "pavilion://system-status", &status);
     Ok(status)
 }
 
 #[tauri::command]
-fn get_brightness() -> Option<u8> {
-    system_status::get_brightness()
+async fn get_brightness() -> Option<u8> {
+    tauri::async_runtime::spawn_blocking(system_status::get_brightness)
+        .await
+        .ok()
+        .flatten()
 }
 
 #[tauri::command]
-fn set_brightness(percent: u8) {
-    system_status::set_brightness(percent);
+async fn set_brightness(percent: u8) {
+    let _ = tauri::async_runtime::spawn_blocking(move || system_status::set_brightness(percent)).await;
 }
 
 #[tauri::command]
-fn open_notifications() {
-    shell::open_notifications();
+async fn open_notifications() {
+    let _ = tauri::async_runtime::spawn_blocking(shell::open_notifications).await;
 }
 
 #[tauri::command]
-fn open_clipboard_history() {
-    shell::open_clipboard_history();
+async fn open_clipboard_history() {
+    let _ = tauri::async_runtime::spawn_blocking(shell::open_clipboard_history).await;
 }
 
 #[tauri::command]
-fn snap_active_window(mode: String) {
-    shell::snap_active_window(&mode);
+async fn snap_active_window(mode: String) {
+    let _ = tauri::async_runtime::spawn_blocking(move || shell::snap_active_window(&mode)).await;
 }
 
 #[tauri::command]
-fn spotlight_apps(query: String) -> Vec<shell::SpotlightApp> {
-    shell::search_spotlight_apps(&query)
+async fn spotlight_apps(query: String) -> Vec<shell::SpotlightApp> {
+    tauri::async_runtime::spawn_blocking(move || shell::search_spotlight_apps(&query))
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
-fn launch_path(path: String) {
-    shell::launch_file_path(&path);
+async fn launch_path(path: String) {
+    let _ = tauri::async_runtime::spawn_blocking(move || shell::launch_file_path(&path)).await;
 }
 
 
@@ -660,13 +929,17 @@ fn get_app_version() -> String {
 }
 
 #[tauri::command]
-fn open_external_url(url: String) -> Result<(), String> {
-    shell::open_external_url(&url)
+async fn open_external_url(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || shell::open_external_url(&url))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn window_control_active(action: String) -> Result<(), String> {
-    taskbar::control_active_window(&action)
+async fn window_control_active(action: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || taskbar::control_active_window(&action))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -692,6 +965,11 @@ fn set_titlebar_excluded_apps(apps: Vec<String>) {
 }
 
 #[tauri::command]
+fn set_custom_titlebar_tuck_config(enabled: bool, apps: Vec<String>, height_px: i32) {
+    taskbar::set_custom_tuck_config(enabled, apps, height_px);
+}
+
+#[tauri::command]
 fn set_merge_titlebar_enabled(enabled: bool) -> bool {
     MERGE_TITLEBAR_ENABLED.store(enabled, Ordering::Relaxed);
     if !enabled {
@@ -710,24 +988,50 @@ fn set_autohide_topbar_tabbed(enabled: bool) -> bool {
 }
 
 #[tauri::command]
-fn list_app_audio_sessions() -> Vec<system_status::AppAudioSession> {
-    system_status::list_app_audio_sessions()
+async fn list_app_audio_sessions() -> Vec<system_status::AppAudioSession> {
+    tauri::async_runtime::spawn_blocking(system_status::list_app_audio_sessions)
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
-fn set_app_audio_volume(pid: u32, percent: u8) -> Result<(), String> {
-    system_status::set_app_audio_volume(pid, percent)
+async fn set_app_audio_volume(pid: u32, percent: u8) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || system_status::set_app_audio_volume(pid, percent))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn toggle_app_audio_mute(pid: u32) -> Result<bool, String> {
-    system_status::toggle_app_audio_mute(pid)
+async fn toggle_app_audio_mute(pid: u32) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || system_status::toggle_app_audio_mute(pid))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn trim_memory_now() {
-    system_status::drop_idle_system_monitor();
-    trim_working_set();
+fn get_keep_awake() -> bool {
+    system_status::get_keep_awake()
+}
+
+#[tauri::command]
+fn set_keep_awake(enabled: bool) -> bool {
+    system_status::set_keep_awake(enabled)
+}
+
+#[tauri::command]
+async fn trim_memory_now() {
+    let _ = tauri::async_runtime::spawn_blocking(|| {
+        system_status::drop_idle_system_monitor();
+        trim_working_set();
+    })
+    .await;
+}
+
+#[tauri::command]
+async fn clean_system_ram() -> system_status::RamCleanResult {
+    tauri::async_runtime::spawn_blocking(system_status::clean_system_ram)
+        .await
+        .unwrap_or_else(|_| system_status::clean_system_ram())
 }
 
 #[tauri::command]
@@ -762,69 +1066,440 @@ fn set_dock_show_delay_ms(ms: u32) -> u32 {
 }
 
 #[tauri::command]
-fn get_audio_outputs() -> Vec<system_status::AudioOutputDevice> {
-    system_status::list_audio_outputs()
+fn set_dock_hide_delay_ms(ms: u32) -> u32 {
+    shell::set_dock_hide_delay_ms(ms)
 }
 
 #[tauri::command]
-fn set_audio_output(device_id: String) -> Result<(), String> {
-    system_status::set_default_audio_output(&device_id)
+fn set_animation_fps(fps: u32) -> u32 {
+    genie::set_animation_fps(fps)
 }
 
 #[tauri::command]
-fn open_settings_window(app: tauri::AppHandle) -> Result<(), String> {
+fn set_dock_trigger_mode(mode: u32) -> u32 {
+    shell::set_dock_trigger_mode(mode)
+}
+
+#[tauri::command]
+fn set_dock_follow_cursor(enabled: bool) -> bool {
+    shell::set_dock_follow_cursor(enabled)
+}
+
+#[tauri::command]
+async fn export_pavilion_backup(
+    dir_path: String,
+    timestamp_label: String,
+    payload_json: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed_dir = dir_path.trim();
+        let target_dir = if trimmed_dir.is_empty() {
+            let profile = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string());
+            std::path::PathBuf::from(profile)
+                .join("Documents")
+                .join("Pavilion Backups")
+        } else {
+            std::path::PathBuf::from(trimmed_dir)
+        };
+        std::fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("Failed to create backup directory: {e}"))?;
+
+        let safe_ts: String = timestamp_label
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(32)
+            .collect();
+        let stamp = if safe_ts.is_empty() {
+            "snapshot".to_string()
+        } else {
+            safe_ts
+        };
+
+        let moodboards_raw = moodboard::load_boards().unwrap_or_else(|| "{}".to_string());
+        let frontend_val: serde_json::Value =
+            serde_json::from_str(&payload_json).unwrap_or(serde_json::Value::Null);
+        let moodboards_val: serde_json::Value =
+            serde_json::from_str(&moodboards_raw).unwrap_or(serde_json::Value::Null);
+
+        let bundle = serde_json::json!({
+            "schema": "pavilion-backup.v1",
+            "exportedAt": stamp,
+            "frontend": frontend_val,
+            "moodboards": moodboards_val
+        });
+        let pretty = serde_json::to_string_pretty(&bundle)
+            .map_err(|e| format!("Failed to serialize backup: {e}"))?;
+
+        let file_name = format!("pavilion-backup-{stamp}.json");
+        let file_path = target_dir.join(&file_name);
+        let tmp_path = target_dir.join(format!("{file_name}.tmp"));
+        std::fs::write(&tmp_path, pretty.as_bytes())
+            .map_err(|e| format!("Failed to write backup: {e}"))?;
+        std::fs::rename(&tmp_path, &file_path)
+            .map_err(|e| format!("Failed to finalize backup: {e}"))?;
+
+        // Keep a rolling latest copy as well
+        let latest_path = target_dir.join("pavilion-backup-latest.json");
+        let _ = std::fs::write(&latest_path, pretty.as_bytes());
+
+        // Prune old timestamped snapshots (keep 15 newest)
+        if let Ok(entries) = std::fs::read_dir(&target_dir) {
+            let mut snaps: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with("pavilion-backup-")
+                        && name.ends_with(".json")
+                        && name != "pavilion-backup-latest.json"
+                    {
+                        let m = e.metadata().ok()?.modified().ok()?;
+                        Some((m, e.path()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            snaps.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, old_path) in snaps.into_iter().skip(15) {
+                let _ = std::fs::remove_file(old_path);
+            }
+        }
+
+        Ok(file_path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_audio_outputs() -> Vec<system_status::AudioOutputDevice> {
+    tauri::async_runtime::spawn_blocking(system_status::list_audio_outputs)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn set_audio_output(device_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || system_status::set_default_audio_output(&device_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_start_menu_apps() -> Vec<shell::SpotlightApp> {
+    tauri::async_runtime::spawn_blocking(shell::get_all_start_menu_apps)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn get_path_icons(paths: Vec<String>) -> std::collections::HashMap<String, Option<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = std::collections::HashMap::with_capacity(paths.len());
+        for path in paths {
+            if path.trim().is_empty() {
+                continue;
+            }
+            let icon = taskbar::extract_icon_for_path(&path);
+            out.insert(path, icon);
+        }
+        out
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct DisplayInfo {
+    id: usize,
+    name: String,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    scale_factor: f64,
+    is_primary: bool,
+    refresh_hz: u32,
+}
+
+fn query_monitor_refresh_hz(dev_name: &str) -> u32 {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
+    unsafe {
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        let wide: Vec<u16> = OsStr::new(dev_name).encode_wide().chain(std::iter::once(0)).collect();
+        let ok = EnumDisplaySettingsW(wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm);
+        if ok != 0 && dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 360 {
+            return dm.dmDisplayFrequency;
+        }
+        let ok_primary = EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm);
+        if ok_primary != 0 && dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 360 {
+            return dm.dmDisplayFrequency;
+        }
+        60
+    }
+}
+
+#[tauri::command]
+fn get_displays(app: tauri::AppHandle) -> Vec<DisplayInfo> {
+    let primary = app.primary_monitor().ok().flatten().map(|m| (m.position().x, m.position().y, m.size().width, m.size().height));
+    let Ok(monitors) = app.available_monitors() else {
+        return Vec::new();
+    };
+    monitors
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let pos = m.position();
+            let sz = m.size();
+            let is_primary = primary
+                .map(|(px, py, pw, ph)| px == pos.x && py == pos.y && pw == sz.width && ph == sz.height)
+                .unwrap_or(i == 0);
+            let name = m
+                .name()
+                .cloned()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| format!("Display {}", i + 1));
+            DisplayInfo {
+                id: i + 1,
+                name,
+                width: sz.width,
+                height: sz.height,
+                x: pos.x,
+                y: pos.y,
+                scale_factor: m.scale_factor(),
+                is_primary,
+                refresh_hz: query_monitor_refresh_hz(&name),
+            }
+        })
+        .collect()
+}
+
+#[tauri::command]
+async fn get_start_menu_profile() -> shell::StartMenuProfile {
+    tauri::async_runtime::spawn_blocking(shell::get_start_menu_profile)
+        .await
+        .unwrap_or_else(|_| shell::StartMenuProfile {
+            username: "User".to_string(),
+            recent: Vec::new(),
+        })
+}
+
+#[tauri::command]
+async fn open_user_folder(kind: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || shell::open_user_folder(&kind))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn power_action(action: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || shell::power_action(&action))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+static START_MENU_OPEN_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[tauri::command]
+async fn open_start_menu_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("start-menu") {
+        let is_vis = win.is_visible().unwrap_or(false);
+        if is_vis {
+            shell::set_start_menu_open(false);
+            let _ = win.hide();
+            trim_working_set();
+        } else {
+            START_MENU_OPEN_AT_MS.store(now_epoch_ms(), Ordering::SeqCst);
+            shell::set_start_menu_open(true);
+            let _ = win.center();
+            let _ = win.unminimize();
+            crate::shell::dismiss_native_start_menu();
+            let _ = win.set_always_on_top(true);
+            let _ = win.show();
+            let _ = win.set_focus();
+            if let Ok(hwnd) = win.hwnd() {
+                crate::taskbar::force_foreground_hwnd(hwnd.0 as isize);
+            }
+        }
+        return Ok(());
+    }
+
+    START_MENU_OPEN_AT_MS.store(now_epoch_ms(), Ordering::SeqCst);
+    shell::set_start_menu_open(true);
+    let win = WebviewWindowBuilder::new(&app, "start-menu", WebviewUrl::App("pages/start-menu.html".into()))
+        .title("Start Menu - Pavilion")
+        .inner_size(1020.0, 660.0)
+        .min_inner_size(860.0, 560.0)
+        .resizable(false)
+        .maximizable(false)
+        .minimizable(false)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .center()
+        .additional_browser_args(WEBVIEW_BROWSER_ARGS)
+        .build()
+        .map_err(|e| e.to_string())?;
+    crate::shell::dismiss_native_start_menu();
+    let _ = win.show();
+    let _ = win.set_focus();
+    if let Ok(hwnd) = win.hwnd() {
+        crate::taskbar::force_foreground_hwnd(hwnd.0 as isize);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_start_menu_window(app: tauri::AppHandle) {
+    let opened_at = START_MENU_OPEN_AT_MS.load(Ordering::SeqCst);
+    if now_epoch_ms().saturating_sub(opened_at) < 250 {
+        return;
+    }
+    if let Some(win) = app.get_webview_window("start-menu") {
+        shell::set_start_menu_open(false);
+        let _ = win.hide();
+        trim_working_set();
+    }
+}
+
+pub(crate) fn toggle_start_menu_from_hook(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let _ = open_start_menu_window(app).await;
+    });
+}
+
+#[tauri::command]
+fn set_win_key_hook_enabled(enabled: bool) {
+    shell::set_win_key_hook_enabled(enabled);
+}
+
+#[tauri::command]
+async fn open_settings_window(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("settings") {
-        let _ = win.show();
         let _ = win.unminimize();
+        let _ = win.show();
         let _ = win.set_focus();
         return Ok(());
     }
 
-    WebviewWindowBuilder::new(&app, "settings", WebviewUrl::App("pages/settings.html".into()))
+    let win = WebviewWindowBuilder::new(&app, "settings", WebviewUrl::App("pages/settings.html".into()))
         .title("Pavilion Settings")
-        .inner_size(640.0, 470.0)
-        .resizable(false)
-        .maximizable(false)
+        .inner_size(940.0, 640.0)
+        .min_inner_size(780.0, 520.0)
+        .resizable(true)
+        .maximizable(true)
         .center()
         .decorations(true)
         .additional_browser_args(WEBVIEW_BROWSER_ARGS)
         .build()
         .map_err(|e| e.to_string())?;
+    let _ = win.show();
+    let _ = win.set_focus();
     Ok(())
 }
 
 
 #[tauri::command]
-fn open_japanese_window(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("japanese") {
-        let _ = win.show();
+async fn open_moodboard_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("moodboard") {
         let _ = win.unminimize();
+        let _ = win.show();
         let _ = win.set_focus();
         return Ok(());
     }
 
-    WebviewWindowBuilder::new(&app, "japanese", WebviewUrl::App("pages/japanese.html".into()))
-        .title("Kana Pop — Learn Japanese")
-        .inner_size(640.0, 490.0)
-        .resizable(false)
-        .maximizable(false)
+    let win = WebviewWindowBuilder::new(&app, "moodboard", WebviewUrl::App("pages/moodboard.html".into()))
+        .title("Moodboard - Pavilion")
+        .inner_size(1200.0, 760.0)
+        .min_inner_size(900.0, 580.0)
+        .resizable(true)
+        .maximizable(true)
         .center()
         .decorations(true)
         .additional_browser_args(WEBVIEW_BROWSER_ARGS)
         .build()
         .map_err(|e| e.to_string())?;
+    let _ = win.show();
+    let _ = win.set_focus();
     Ok(())
 }
 
 #[tauri::command]
-fn open_japanese_quiz_window(
+async fn load_moodboards() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(moodboard::load_boards)
+        .await
+        .ok()
+        .flatten()
+}
+
+#[tauri::command]
+async fn save_moodboards(data: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || moodboard::save_boards(&data))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn fetch_moodboard_link_preview(url: String) -> Result<moodboard::LinkPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || moodboard::fetch_link_preview(&url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn fetch_moodboard_image_data_url(url: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || moodboard::fetch_image_data_url(&url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_japanese_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("japanese") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(());
+    }
+
+    let win = WebviewWindowBuilder::new(&app, "japanese", WebviewUrl::App("pages/japanese.html".into()))
+        .title("Kana Pop - Learn Japanese")
+        .inner_size(880.0, 640.0)
+        .min_inner_size(760.0, 540.0)
+        .resizable(true)
+        .maximizable(true)
+        .center()
+        .decorations(true)
+        .additional_browser_args(WEBVIEW_BROWSER_ARGS)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let _ = win.show();
+    let _ = win.set_focus();
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_japanese_quiz_window(
     app: tauri::AppHandle,
     force: bool,
     pause_fullscreen: bool,
 ) -> Result<(), String> {
     if !force
         && pause_fullscreen
-        && shell::is_foreground_fullscreen(
+        && shell::is_any_monitor_fullscreen(
             MONITOR_PHYS_X.load(Ordering::Relaxed),
             MONITOR_PHYS_Y.load(Ordering::Relaxed),
             MONITOR_PHYS_W.load(Ordering::Relaxed),
@@ -858,7 +1533,7 @@ fn open_japanese_quiz_window(
 }
 
 #[tauri::command]
-fn close_japanese_quiz_window(app: tauri::AppHandle) {
+async fn close_japanese_quiz_window(app: tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("japanese-quiz") {
         let _ = win.close();
         trim_working_set();
@@ -868,14 +1543,17 @@ fn close_japanese_quiz_window(app: tauri::AppHandle) {
 #[tauri::command]
 fn restart_app(app: tauri::AppHandle) {
     MONITOR_RUNNING.store(false, Ordering::SeqCst);
+    taskbar::restore_all_merged_titlebars();
+    genie::shutdown();
     shell::shutdown();
     app.restart();
 }
 
 #[tauri::command]
-fn quit_app(app: tauri::AppHandle) {
+fn quit_app(app: tauri::AppHandle, lang: Option<String>) {
+    let language = lang.unwrap_or_else(|| "en".to_string());
     thread::spawn(move || {
-        if shell::confirm_quit() {
+        if shell::confirm_quit(&language) {
             app.exit(0);
         }
     });
@@ -989,6 +1667,7 @@ fn create_overlay_windows(app: &tauri::App) -> tauri::Result<()> {
             let mx = mon.position().x;
             let my = mon.position().y;
             let mw = mon.size().width as i32;
+            let mh = mon.size().height as i32;
             let mscale = mon.scale_factor();
             if mx == phys_x && my == phys_y {
                 continue;
@@ -1013,7 +1692,7 @@ fn create_overlay_windows(app: &tauri::App) -> tauri::Result<()> {
             .build()
             {
                 let hwnd = extra.hwnd().map(|h| h.0 as isize).unwrap_or(0);
-                shell::add_secondary_topbar(hwnd, mx, my, mw, m_top_h);
+                shell::add_secondary_topbar(hwnd, mx, my, mw, mh, m_top_h);
             }
         }
     }
@@ -1029,6 +1708,7 @@ fn create_overlay_windows(app: &tauri::App) -> tauri::Result<()> {
             dock_reserved_phys,
         );
         shell::start_shell_watcher();
+    shell::start_win_key_hook(app.handle().clone());
         shell::spawn_taskbar_watchdog();
     }
 
@@ -1057,6 +1737,37 @@ fn create_overlay_windows(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(
+        lp_mutex_attributes: *mut std::ffi::c_void,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> *mut std::ffi::c_void;
+    fn GetLastError() -> u32;
+}
+
+/// Ensures only one Pavilion Space instance runs at a time (prevents duplicate Top Bar / Dock).
+pub fn acquire_single_instance_lock() -> bool {
+    static INSTANCE_MUTEX: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    let name: Vec<u16> = "Local\\PavilionSpaceSingleInstance_v1"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        let h = CreateMutexW(std::ptr::null_mut(), 1, name.as_ptr());
+        if h.is_null() {
+            return true;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return false;
+        }
+        INSTANCE_MUTEX.store(h as isize, Ordering::SeqCst);
+        true
+    }
+}
+
 pub fn handle_watchdog_mode() -> bool {
     shell::handle_watchdog_mode()
 }
@@ -1068,6 +1779,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             network_stats,
             active_window,
+            active_window_icon,
+            active_window_state,
             dock_visible,
             get_autohide_dock,
             set_autohide_dock,
@@ -1104,22 +1817,45 @@ pub fn run() {
             window_control_active,
             set_spotlight_hotkey,
             set_titlebar_excluded_apps,
+            set_custom_titlebar_tuck_config,
             set_merge_titlebar_enabled,
             set_autohide_topbar_tabbed,
             list_app_audio_sessions,
             set_app_audio_volume,
             toggle_app_audio_mute,
+            get_keep_awake,
+            set_keep_awake,
             trim_memory_now,
+            clean_system_ram,
             get_genie_enabled,
             set_genie_enabled,
             set_genie_duration_ms,
             get_taskbar_hidden,
             set_taskbar_hidden,
             set_dock_show_delay_ms,
+            set_dock_hide_delay_ms,
+            set_animation_fps,
+            set_dock_trigger_mode,
+            set_dock_follow_cursor,
+            export_pavilion_backup,
             get_audio_outputs,
             set_audio_output,
             open_settings_window,
+            open_start_menu_window,
+            hide_start_menu_window,
+            set_win_key_hook_enabled,
+            get_start_menu_apps,
+            get_start_menu_profile,
+            get_path_icons,
+            get_displays,
+            open_user_folder,
+            power_action,
             open_japanese_window,
+            open_moodboard_window,
+            load_moodboards,
+            save_moodboards,
+            fetch_moodboard_link_preview,
+            fetch_moodboard_image_data_url,
             open_japanese_quiz_window,
             close_japanese_quiz_window,
             restart_app,
